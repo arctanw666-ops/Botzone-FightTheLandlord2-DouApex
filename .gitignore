@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+*.exe
+*.out
+*.o
+*.obj
+pretrained/
+checkpoints/card_wp/
+checkpoints/cf_dataset.npz
+checkpoints/bid_net_raw.ckpt
+_tmp/
+.vscode/
+.idea/
