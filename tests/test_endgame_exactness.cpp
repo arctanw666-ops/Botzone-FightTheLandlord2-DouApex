@@ -52,12 +52,12 @@ int main() {
     for (int r = 0; r < 13; ++r) for (int k = 0; k < 4; ++k) deck[idx++] = r;
     deck[idx++] = 13; deck[idx++] = 14;
 
-    for (int t = 0; t < 400; ++t) {
+    for (int t = 0; t < 700; ++t) {
         std::shuffle(deck, deck + 54, rng);
         Hand hands[3];
-        int n0 = 3 + (rng() % 4); // 3..6
-        int n1 = 3 + (rng() % 4);
-        int n2 = 3 + (rng() % 4);
+        int n0 = 2 + (rng() % 5); // 2..6 (高密度覆盖 1手必胜、喂队友、跟牌放走!)
+        int n1 = 2 + (rng() % 5);
+        int n2 = 2 + (rng() % 5);
         int p = 0;
         for (int i = 0; i < n0; ++i) hands[0].add(deck[p++], 1);
         for (int i = 0; i < n1; ++i) hands[1].add(deck[p++], 1);
@@ -65,20 +65,43 @@ int main() {
         int landlord = rng() % 3;
         int curr = rng() % 3;
 
+        // 50% 测试自由出牌，50% 测试先由上家打出一张牌后的跟牌状态!
+        uint8_t lt = MT_PASS, lr = 0, ll = 0;
+        int last_seat = curr, ps = 0;
+        if (t % 2 == 1) {
+            int prev = (curr + 2) % 3;
+            if (hands[prev].total >= 2) {
+                std::vector<Move> pmoves;
+                generate_legal_moves(hands[prev].c, MT_PASS, 0, 0, pmoves, true);
+                if (!pmoves.empty()) {
+                    const Move& pm = pmoves[rng() % pmoves.size()];
+                    if (pm.cnt < hands[prev].total) {
+                        hands[prev].apply_move(pm);
+                        lt = pm.type; lr = pm.rank; ll = pm.len;
+                        last_seat = prev; ps = (rng() % 2); // 测试 ps=0 和 ps=1 (队友控场)!
+                        if (ps == 1) last_seat = (curr + 1) % 3;
+                    }
+                }
+            }
+        }
+
         std::vector<Move> legal;
-        generate_legal_moves(hands[curr].c, MT_PASS, 0, 0, legal, true);
+        generate_legal_moves(hands[curr].c, lt, lr, ll, legal, true);
         solver.begin_world(landlord);
         auto ddl = std::chrono::steady_clock::now() + std::chrono::seconds(2);
 
         for (size_t ci = 0; ci < std::min<size_t>(legal.size(), 5); ++ci) {
             int fast_res = solver.eval_move_in_current_world(
-                hands, curr, MT_PASS, 0, 0, curr, 0, legal[ci], 300000, ddl
+                hands, curr, lt, lr, ll, last_seat, ps, legal[ci], 300000, ddl
             );
             Hand h_copy[3] = {hands[0], hands[1], hands[2]};
             int b_nodes = 0;
             int raw_b = 0;
-            if (legal[ci].cnt == h_copy[curr].total) raw_b = (curr == landlord) ? 1 : -1;
-            else {
+            if (legal[ci].type == MT_PASS) {
+                raw_b = brute_ab(h_copy, (curr + 1) % 3, landlord, lt, lr, ll, ps + 1, b_nodes);
+            } else if (legal[ci].cnt == h_copy[curr].total) {
+                raw_b = (curr == landlord) ? 1 : -1;
+            } else {
                 h_copy[curr].apply_move(legal[ci]);
                 raw_b = brute_ab(h_copy, (curr + 1) % 3, landlord, legal[ci].type, legal[ci].rank, legal[ci].len, 0, b_nodes);
             }
@@ -89,11 +112,43 @@ int main() {
                 mismatched++;
                 if (mismatched <= 5) {
                     std::cout << "[MISMATCH] t=" << t << " ci=" << ci << " fast=" << fast_res << " true=" << true_res
-                              << " ll=" << landlord << " curr=" << curr << "\n";
+                              << " ll=" << landlord << " curr=" << curr << " lt=" << (int)lt << " ps=" << ps << "\n";
                 }
             }
         }
     }
-    std::cout << "EndgameSolver Exactness Test: tested=" << tested << ", skipped=" << skipped << ", mismatched=" << mismatched << "\n";
+    std::cout << "EndgameSolver v4 Exactness Test: tested=" << tested << ", skipped=" << skipped << ", mismatched=" << mismatched << "\n";
+
+    // 额外测 120 个 26~30 张真实大型残局的算穿率与耗时!
+    int big_total = 0, big_solved = 0;
+    long long big_nodes = 0;
+    auto bt0 = std::chrono::steady_clock::now();
+    for (int t = 0; t < 120; ++t) {
+        std::shuffle(deck, deck + 54, rng);
+        Hand hands[3];
+        int n0 = 8 + (rng() % 3); // 8..10 (总牌 24..30)
+        int n1 = 8 + (rng() % 3);
+        int n2 = 8 + (rng() % 3);
+        int p = 0;
+        for (int i = 0; i < n0; ++i) hands[0].add(deck[p++], 1);
+        for (int i = 0; i < n1; ++i) hands[1].add(deck[p++], 1);
+        for (int i = 0; i < n2; ++i) hands[2].add(deck[p++], 1);
+        int landlord = rng() % 3;
+        int curr = rng() % 3;
+        std::vector<Move> legal;
+        generate_legal_moves(hands[curr].c, MT_PASS, 0, 0, legal, true);
+        solver.begin_world(landlord);
+        auto ddl = std::chrono::steady_clock::now() + std::chrono::milliseconds(150);
+        for (size_t ci = 0; ci < std::min<size_t>(legal.size(), 5); ++ci) {
+            int res = solver.eval_move_in_current_world(hands, curr, MT_PASS, 0, 0, curr, 0, legal[ci], 85000, ddl);
+            big_total++;
+            if (res != 0) big_solved++;
+            big_nodes += solver.last_nodes();
+        }
+    }
+    auto bms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - bt0).count();
+    std::cout << "Big Endgame (24-30 cards, 120 worlds x 5 cands): solved=" << big_solved << "/" << big_total
+              << " (" << (100.0 * big_solved / std::max(1, big_total)) << "%), avg_nodes="
+              << (big_nodes / std::max(1, big_total)) << ", total_ms=" << bms << "\n";
     return mismatched == 0 ? 0 : 1;
 }

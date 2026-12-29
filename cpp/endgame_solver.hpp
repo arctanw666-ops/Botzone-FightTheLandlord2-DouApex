@@ -231,7 +231,8 @@ struct ZobristTable {
 struct TTEntry {
     uint64_t key;
     uint16_t gen;
-    int8_t val; // +1 = 地主胜, -1 = 农民胜, 0 = 空
+    uint16_t best_sig; // 零内存增量内嵌哈希最佳走法 (仍是 16 字节对齐!)
+    int8_t val;        // +1 = 地主胜, -1 = 农民胜, 0 = 空
     uint8_t pad;
 };
 
@@ -267,6 +268,17 @@ class ExactEndgameSolver {
         return h;
     }
 
+    static inline bool can_beat_move(const Move& m, uint8_t lt, uint8_t lr, uint8_t ll) {
+        if (m.type == MT_INVALID || m.type == MT_PASS) return false;
+        if (lt == MT_PASS) return true;
+        if (lt == MT_ROCKET) return false;
+        if (m.type == MT_ROCKET) return true;
+        if (m.type == MT_BOMB) {
+            return (lt != MT_BOMB) || (m.rank > lr);
+        }
+        return (m.type == lt) && (m.len == ll) && (m.rank > lr);
+    }
+
     int ab_search(
         Hand hands[3],
         int curr,
@@ -278,7 +290,7 @@ class ExactEndgameSolver {
         int ply,
         uint64_t cards_hash
     ) {
-        if ((++nodes_ & 1023) == 0) {
+        if ((++nodes_ & 255) == 0) {
             if (nodes_ >= node_limit_ || std::chrono::steady_clock::now() >= deadline_) {
                 aborted_ = true;
                 return 0;
@@ -287,12 +299,107 @@ class ExactEndgameSolver {
         if (aborted_ || ply >= MAX_PLY - 1) return 0;
 
         bool is_max = (curr == landlord_);
+        int nxt = (curr + 1) % 3;
         uint8_t eff_lt = (pass_streak >= 2) ? static_cast<uint8_t>(MT_PASS) : lt;
         uint8_t eff_lr = (eff_lt == MT_PASS) ? 0 : lr;
         uint8_t eff_ll = (eff_lt == MT_PASS) ? 0 : ll;
         int eff_ps = (eff_lt == MT_PASS) ? 0 : pass_streak;
 
-        // 1. 自由出牌时快速检测：一手出完 OR 火箭+一手出完 OR 无敌大炸弹/最大单对+一手出完！
+        // 0. 农民跟牌 O(1) 过牌放走下家队友即时必胜剪枝 (100% 严格等价!):
+        // 若当前是农民、下家就是队友、且队友全手牌是一手合法牌：
+        // - 若 eff_ps == 1 (队友自己控场)，我 PASS 后队友自由出牌一手清空胜；
+        // - 若 eff_ps == 0 (地主刚出牌)，只要队友这手牌能压死当前牌面，我 PASS 后队友直接接牌一手清空胜！
+        Move mate_one_hand;
+        bool has_mate_one = false;
+        int mate = -1;
+        if (!is_max) {
+            mate = (curr == (landlord_ + 1) % 3) ? (landlord_ + 2) % 3 : (landlord_ + 1) % 3;
+            if (hands[mate].total <= 12) {
+                mate_one_hand = identify_move_from_counts(hands[mate].c);
+                has_mate_one = (mate_one_hand.type != MT_INVALID && mate_one_hand.type != MT_PASS);
+            }
+            if (has_mate_one && eff_lt != MT_PASS && nxt == mate) {
+                if (eff_ps >= 1 || can_beat_move(mate_one_hand, eff_lt, eff_lr, eff_ll)) {
+                    return -1;
+                }
+            }
+        }
+
+        // 0.5 跟牌状态 O(1) 无敌两步必胜快判 (100% 严格等价!):
+        // 若我手里有火箭/敌方管不住的炸弹/敌方无炸时的无敌大单或大对能压死当前牌面，且出完后剩余一手合法清空 -> 直接判胜！
+        if (eff_lt != MT_PASS && eff_lt != MT_ROCKET && hands[curr].total > 2) {
+            if (hands[curr].c[13] == 1 && hands[curr].c[14] == 1) {
+                uint8_t rem[15];
+                std::memcpy(rem, hands[curr].c, 15);
+                rem[13] = 0; rem[14] = 0;
+                Move rem_all = identify_move_from_counts(rem);
+                if (rem_all.type != MT_INVALID && rem_all.type != MT_PASS) {
+                    return is_max ? 1 : -1;
+                }
+            }
+            int e1 = is_max ? ((landlord_ + 1) % 3) : landlord_;
+            int e2 = is_max ? ((landlord_ + 2) % 3) : landlord_;
+            bool opp_rocket = (hands[e1].c[13] && hands[e1].c[14]) || (hands[e2].c[13] && hands[e2].c[14]);
+            if (!opp_rocket) {
+                int max_opp_bomb = -1;
+                for (int r = 12; r >= 0; --r) {
+                    if (hands[e1].c[r] == 4 || hands[e2].c[r] == 4) { max_opp_bomb = r; break; }
+                }
+                int min_need_bomb = (eff_lt == MT_BOMB) ? std::max(static_cast<int>(eff_lr), max_opp_bomb) : max_opp_bomb;
+                if (hands[curr].total > 4) {
+                    for (int r = 12; r > min_need_bomb; --r) {
+                        if (hands[curr].c[r] == 4) {
+                            uint8_t rem[15];
+                            std::memcpy(rem, hands[curr].c, 15);
+                            rem[r] = 0;
+                            Move rem_all = identify_move_from_counts(rem);
+                            if (rem_all.type != MT_INVALID && rem_all.type != MT_PASS) {
+                                return is_max ? 1 : -1;
+                            }
+                        }
+                    }
+                }
+                if (max_opp_bomb < 0) {
+                    if (eff_lt == MT_SINGLE) {
+                        int max_opp_s = -1;
+                        for (int r = 14; r >= 0; --r) {
+                            if (hands[e1].c[r] >= 1 || hands[e2].c[r] >= 1) { max_opp_s = r; break; }
+                        }
+                        int need_s = std::max(static_cast<int>(eff_lr), max_opp_s);
+                        for (int r = 14; r > need_s; --r) {
+                            if (hands[curr].c[r] >= 1) {
+                                uint8_t rem[15];
+                                std::memcpy(rem, hands[curr].c, 15);
+                                rem[r] -= 1;
+                                Move rem_all = identify_move_from_counts(rem);
+                                if (rem_all.type != MT_INVALID && rem_all.type != MT_PASS) {
+                                    return is_max ? 1 : -1;
+                                }
+                            }
+                        }
+                    } else if (eff_lt == MT_PAIR) {
+                        int max_opp_p = -1;
+                        for (int r = 12; r >= 0; --r) {
+                            if (hands[e1].c[r] >= 2 || hands[e2].c[r] >= 2) { max_opp_p = r; break; }
+                        }
+                        int need_p = std::max(static_cast<int>(eff_lr), max_opp_p);
+                        for (int r = 12; r > need_p; --r) {
+                            if (hands[curr].c[r] >= 2) {
+                                uint8_t rem[15];
+                                std::memcpy(rem, hands[curr].c, 15);
+                                rem[r] -= 2;
+                                Move rem_all = identify_move_from_counts(rem);
+                                if (rem_all.type != MT_INVALID && rem_all.type != MT_PASS) {
+                                    return is_max ? 1 : -1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 1. 自由出牌时快速检测：一手出完 OR 火箭+一手出完 OR 无敌大炸弹/最大单对+一手出完 OR 精准喂下家队友一手清空!
         if (eff_lt == MT_PASS) {
             Move all = identify_move_from_counts(hands[curr].c);
             if (all.type != MT_INVALID && all.type != MT_PASS) {
@@ -307,13 +414,39 @@ class ExactEndgameSolver {
                     return is_max ? 1 : -1;
                 }
             }
+            // 双农民下家队友 1 手必胜 O(1) 喂牌快判 (中间不隔地主，100% 严格等价!)
+            if (!is_max && has_mate_one && nxt == mate) {
+                if (mate_one_hand.type == MT_ROCKET) {
+                    return -1; // 任意出牌下家队友火箭直接清空！
+                }
+                if (mate_one_hand.type == MT_BOMB) {
+                    // 只要当前农民有任何非火箭且不大于队友炸弹的合法牌（任意单张即可），喂出后队友直接炸完！
+                    for (int r = 0; r < 15; ++r) {
+                        if (hands[curr].c[r] >= 1) return -1;
+                    }
+                } else if (mate_one_hand.type == MT_SINGLE) {
+                    for (int r = 0; r < mate_one_hand.rank; ++r) {
+                        if (hands[curr].c[r] >= 1) return -1;
+                    }
+                } else if (mate_one_hand.type == MT_PAIR) {
+                    for (int r = 0; r < mate_one_hand.rank; ++r) {
+                        if (hands[curr].c[r] >= 2) return -1;
+                    }
+                } else if (mate_one_hand.type == MT_TRIPLE) {
+                    for (int r = 0; r < mate_one_hand.rank; ++r) {
+                        if (hands[curr].c[r] >= 3) return -1;
+                    }
+                }
+            }
+            // 两步无敌快判：地主需防两家农民，而农民只需防地主一人！(不再把队友当敌人!)
             if (hands[curr].total > 2) {
-                int o1 = (curr + 1) % 3, o2 = (curr + 2) % 3;
-                bool opp_rocket = (hands[o1].c[13] && hands[o1].c[14]) || (hands[o2].c[13] && hands[o2].c[14]);
+                int e1 = is_max ? ((landlord_ + 1) % 3) : landlord_;
+                int e2 = is_max ? ((landlord_ + 2) % 3) : landlord_;
+                bool opp_rocket = (hands[e1].c[13] && hands[e1].c[14]) || (hands[e2].c[13] && hands[e2].c[14]);
                 if (!opp_rocket) {
                     int max_opp_bomb = -1;
                     for (int r = 12; r >= 0; --r) {
-                        if (hands[o1].c[r] == 4 || hands[o2].c[r] == 4) { max_opp_bomb = r; break; }
+                        if (hands[e1].c[r] == 4 || hands[e2].c[r] == 4) { max_opp_bomb = r; break; }
                     }
                     if (hands[curr].total > 4) {
                         for (int r = 12; r > max_opp_bomb; --r) {
@@ -331,10 +464,10 @@ class ExactEndgameSolver {
                     if (max_opp_bomb < 0) {
                         int max_opp_s = -1, max_opp_p = -1;
                         for (int r = 14; r >= 0; --r) {
-                            if (hands[o1].c[r] >= 1 || hands[o2].c[r] >= 1) { max_opp_s = r; break; }
+                            if (hands[e1].c[r] >= 1 || hands[e2].c[r] >= 1) { max_opp_s = r; break; }
                         }
                         for (int r = 12; r >= 0; --r) {
-                            if (hands[o1].c[r] >= 2 || hands[o2].c[r] >= 2) { max_opp_p = r; break; }
+                            if (hands[e1].c[r] >= 2 || hands[e2].c[r] >= 2) { max_opp_p = r; break; }
                         }
                         for (int r = 14; r > max_opp_s; --r) {
                             if (hands[curr].c[r] >= 1) {
@@ -371,8 +504,14 @@ class ExactEndgameSolver {
             hkey ^= zob_.last_type_hash[eff_lt] ^ zob_.last_rank_hash[eff_lr] ^ zob_.last_len_hash[eff_ll] ^ zob_.pass_hash[eff_ps];
         }
         TTEntry& slot = tt_[hkey & TT_MASK];
-        if (slot.gen == gen_ && slot.val != 0 && slot.key == hkey) {
-            return slot.val;
+        uint16_t tt_best_sig = 0xFFFFu;
+        if (slot.key == hkey) {
+            if (slot.gen == gen_ && slot.val != 0) {
+                return slot.val;
+            }
+            if (slot.best_sig != 0xFFFFu) {
+                tt_best_sig = slot.best_sig;
+            }
         }
 
         // 3. 零分配生成合法动作
@@ -386,20 +525,28 @@ class ExactEndgameSolver {
                 int res = is_max ? 1 : -1;
                 slot.key = hkey;
                 slot.gen = gen_;
+                slot.best_sig = encode_move_sig(moves[i]);
                 slot.val = static_cast<int8_t>(res);
                 return res;
             }
         }
 
-        // 5. 单次预计算启发式分 + 同层 Killer Move 优先 + 惰性选择排序 (Lazy Move Picking, 剪枝零冗余排序!)
+        // 5. v4 超级着法排序：TT Hash Move + 精确喂队友一手清空 + 报单精准攻防 + 翼牌防拆牌 + Killer + History + Lazy Picking!
         bool teammate_leading = (!is_max && eff_lt != MT_PASS && last_seat != landlord_);
         int enemy_min_cards = is_max
             ? std::min(hands[(landlord_ + 1) % 3].total, hands[(landlord_ + 2) % 3].total)
             : hands[landlord_].total;
-        int mate_cards = 99;
-        if (!is_max) {
-            int mate = (curr == (landlord_ + 1) % 3) ? (landlord_ + 2) % 3 : (landlord_ + 1) % 3;
-            mate_cards = hands[mate].total;
+        int enemy_single_max = -1;
+        if (enemy_min_cards == 1) {
+            int e1 = is_max ? ((landlord_ + 1) % 3) : landlord_;
+            int e2 = is_max ? ((landlord_ + 2) % 3) : landlord_;
+            for (int r = 14; r >= 0; --r) {
+                if ((hands[e1].total == 1 && hands[e1].c[r] == 1) ||
+                    (hands[e2].total == 1 && hands[e2].c[r] == 1)) {
+                    enemy_single_max = r;
+                    break;
+                }
+            }
         }
         const uint16_t k0 = killer_[ply][0];
         const uint16_t k1 = killer_[ply][1];
@@ -417,8 +564,8 @@ class ExactEndgameSolver {
             const Move& m = moves[i];
             int score = 0;
             if (m.type == MT_PASS) {
-                if (teammate_leading) score = 650;
-                else if (enemy_min_cards <= 2) score = -650;
+                if (teammate_leading) score = 680;
+                else if (enemy_min_cards <= 2) score = -680;
                 else score = -50;
             } else {
                 score = static_cast<int>(m.cnt) * 45;
@@ -427,23 +574,49 @@ class ExactEndgameSolver {
                 }
                 if (eff_lt == MT_PASS) {
                     score -= static_cast<int>(m.rank) * 3;
-                    if (enemy_min_cards == 1 && m.type == MT_SINGLE) score -= 240;
-                    if (mate_cards == 1 && m.type == MT_SINGLE && m.rank <= 7) score += 500 - static_cast<int>(m.rank) * 15;
+                    // 敌方报单明牌精准攻防：不送小于敌方唯一单张的牌，优先顶大单或走多张组合!
+                    if (enemy_single_max >= 0 && m.type == MT_SINGLE) {
+                        if (m.rank >= enemy_single_max) score += 260;
+                        else score -= 460;
+                    }
+                    // 精准喂队友一手清空 (哪怕队友在上家也高优尝试!)
+                    if (has_mate_one && can_beat_move(mate_one_hand, m.type, m.rank, m.len)) {
+                        score += 1400 - static_cast<int>(m.rank) * 10;
+                    }
                 } else {
-                    if (enemy_min_cards <= 2) score += static_cast<int>(m.rank) * 6;
-                    else score -= static_cast<int>(m.rank) * 2;
+                    if (enemy_single_max >= 0 && m.type == MT_SINGLE) {
+                        if (m.rank >= enemy_single_max) score += 320;
+                        else score -= 350;
+                    } else if (enemy_min_cards <= 2) {
+                        score += static_cast<int>(m.rank) * 6;
+                    } else {
+                        score -= static_cast<int>(m.rank) * 2;
+                    }
+                }
+                // 翼牌拆牌惩罚 (三带/四带/飞机带翼优先纯孤单/纯对子，减少无意义拆对拆炸分支!)
+                if (m.type == MT_TRIPLE_SINGLE || m.type == MT_TRIPLE_PAIR ||
+                    m.type == MT_FOUR_TWO_SINGLES || m.type == MT_FOUR_TWO_PAIRS ||
+                    m.type == MT_PLANE_SINGLES || m.type == MT_PLANE_PAIRS) {
+                    for (int r = 0; r < 15; ++r) {
+                        if (m.c[r] > 0 && m.c[r] < 3) {
+                            uint8_t hc = hands[curr].c[r];
+                            if (hc == 4) score -= 160;
+                            else if (hc == 3) score -= 60;
+                            else if (hc == 2 && m.c[r] == 1) score -= 35;
+                        }
+                    }
                 }
             }
             if (m.type != MT_PASS) {
                 uint16_t sig = encode_move_sig(m);
-                if (sig == k0) score += 450;
+                if (sig == tt_best_sig) score += 2200;
+                else if (sig == k0) score += 450;
                 else if (sig == k1) score += 280;
                 if (m.type < 18 && m.rank < 16) score += std::min(300, hist_[m.type][m.rank]);
             }
             sc_ptr[i] = score;
         }
 
-        int nxt = (curr + 1) % 3;
         bool has_unknown = false;
 
         for (size_t i = 0; i < M; ++i) {
@@ -482,16 +655,18 @@ class ExactEndgameSolver {
             if (val == 0) {
                 has_unknown = true;
             } else if ((is_max && val == 1) || (!is_max && val == -1)) {
+                uint16_t win_sig = 0xFFFFu;
                 if (m.type != MT_PASS) {
-                    uint16_t sig = encode_move_sig(m);
-                    if (sig != killer_[ply][0]) {
+                    win_sig = encode_move_sig(m);
+                    if (win_sig != killer_[ply][0]) {
                         killer_[ply][1] = killer_[ply][0];
-                        killer_[ply][0] = sig;
+                        killer_[ply][0] = win_sig;
                     }
                     if (m.type < 18 && m.rank < 16) hist_[m.type][m.rank] += 8;
                 }
                 slot.key = hkey;
                 slot.gen = gen_;
+                slot.best_sig = win_sig;
                 slot.val = static_cast<int8_t>(val);
                 return val;
             }
@@ -501,22 +676,30 @@ class ExactEndgameSolver {
         int lose_val = is_max ? -1 : 1;
         slot.key = hkey;
         slot.gen = gen_;
+        slot.best_sig = 0xFFFFu;
         slot.val = static_cast<int8_t>(lose_val);
         return lose_val;
     }
 
 public:
-    ExactEndgameSolver() : tt_(TT_SIZE) {
-        std::memset(tt_.data(), 0, tt_.size() * sizeof(TTEntry));
+    ExactEndgameSolver() {
         std::memset(killer_, 0xFF, sizeof(killer_));
         std::memset(hist_, 0, sizeof(hist_));
-        for (int i = 0; i < MAX_PLY; ++i) move_pool_[i].reserve(128);
     }
 
-    // 世代号零清零开销切换世界（省去每世界 16MB memset！跨候选共享全部已解子树！）
+    int last_nodes() const { return nodes_; }
+
+    // 世代号零清零开销切换世界（按需懒分配 16MB TT，默认 eg_cap=0 时 0 内存占用！）
     void begin_world(int landlord_seat) {
-        if (++gen_ == 0) {
+        if (tt_.empty()) {
+            tt_.resize(TT_SIZE);
             std::memset(tt_.data(), 0, tt_.size() * sizeof(TTEntry));
+            for (size_t i = 0; i < TT_SIZE; ++i) tt_[i].best_sig = 0xFFFFu;
+            for (int i = 0; i < MAX_PLY; ++i) move_pool_[i].reserve(128);
+            gen_ = 1;
+        } else if (++gen_ == 0) {
+            std::memset(tt_.data(), 0, tt_.size() * sizeof(TTEntry));
+            for (size_t i = 0; i < TT_SIZE; ++i) tt_[i].best_sig = 0xFFFFu;
             gen_ = 1;
         }
         std::memset(killer_, 0xFF, sizeof(killer_));

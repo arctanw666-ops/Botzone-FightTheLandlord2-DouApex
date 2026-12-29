@@ -18,6 +18,8 @@
 #include <vector>
 
 #include "rules.hpp"
+#include "ftt_engine.hpp"
+#include "open_value_engine.hpp"
 
 #ifdef _BOTZONE_ONLINE
 #include <Eigen/Dense>
@@ -127,34 +129,11 @@ struct ResBlock1D {
 // Y(M, N) = X(M, K) * W^T(K, N) + b(N)
 // 其中 X 是行优先 (M, K)，W 是行优先 (N, K)，Y 是行优先 (M, N)
 inline void gemm_nt_bias(const float* X, const float* W, const float* b, float* Y, int M, int K, int N) {
-#if DOU_USE_EIGEN
-    using RowMat = Eigen::Matrix<float, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
-    Eigen::Map<const RowMat> mX(X, M, K);
-    Eigen::Map<const RowMat> mW(W, N, K);
-    Eigen::Map<RowMat> mY(Y, M, N);
-    mY.noalias() = mX * mW.transpose();
-    Eigen::Map<const Eigen::RowVectorXf> vb(b, N);
-    mY.rowwise() += vb;
-#else
+    ftt_gemm_nt(X, W, Y, M, K, N);
     for (int m = 0; m < M; ++m) {
-        const float* x_row = X + static_cast<size_t>(m) * K;
         float* y_row = Y + static_cast<size_t>(m) * N;
-        for (int n = 0; n < N; ++n) {
-            const float* w_row = W + static_cast<size_t>(n) * K;
-            float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
-            int k = 0;
-            for (; k + 3 < K; k += 4) {
-                acc0 += x_row[k] * w_row[k];
-                acc1 += x_row[k + 1] * w_row[k + 1];
-                acc2 += x_row[k + 2] * w_row[k + 2];
-                acc3 += x_row[k + 3] * w_row[k + 3];
-            }
-            float acc = b[n] + (acc0 + acc1) + (acc2 + acc3);
-            for (; k < K; ++k) acc += x_row[k] * w_row[k];
-            y_row[n] = acc;
-        }
+        for (int n = 0; n < N; ++n) y_row[n] += b[n];
     }
-#endif
 }
 
 // 批量 Conv1D: 输入 X 布局为 (B, in_c, L_in)，输出 Y 布局为 (B, out_c, L_out)
@@ -221,6 +200,15 @@ inline float gelu_scalar(float x) {
     return 0.5f * x * (1.0f + std::erff(x * 0.7071067811865475244f));
 }
 
+inline float mish_scalar(float x) {
+    float sp = (x > 20.0f) ? x : std::log1p(std::exp(x));
+    return x * std::tanh(sp);
+}
+
+inline void mish_inplace(std::vector<float>& v) {
+    for (float& x : v) x = mish_scalar(x);
+}
+
 inline float sigmoid_scalar(float x) {
     if (x >= 0.0f) {
         float e = std::exp(-x);
@@ -236,6 +224,8 @@ inline float logit_scalar(float p) {
     if (p > 1.0f - 1e-4f) p = 1.0f - 1e-4f;
     return std::log(p / (1.0f - p));
 }
+
+inline void counts_to_54(const uint8_t cnts[15], float out[54]);
 
 // =========================================================================
 // 三个网络定义: ResnetCardModel / BidModel / BeliefModel
@@ -275,7 +265,8 @@ struct ResnetCardModel {
         int B,
         std::vector<float>& out_score,
         std::vector<float>& out_wp,
-        float alpha_override = -1.0f
+        float alpha_override = -1.0f,
+        float adp_temp = 8.0f
     ) const {
         // Shared Prefix Conv1 优化：对公共的 39 通道 (ic = 1..39) 仅卷积 1 次，得到 base_c1(80, 27)！
         const int L1 = 27;
@@ -379,41 +370,178 @@ struct ResnetCardModel {
             float eff_a = (alpha_override >= 0.0f) ? alpha_override : wp_alpha;
             for (int b = 0; b < B; ++b) {
                 float wp = sigmoid_scalar(wp_logit[b]);
-                float adp_p = sigmoid_scalar(adp[b] * 8.0f);
+                float adp_p = sigmoid_scalar(adp[b] * adp_temp);
                 out_wp[b] = wp;
                 out_score[b] = eff_a * wp + (1.0f - eff_a) * adp_p;
             }
         } else {
             for (int b = 0; b < B; ++b) {
                 out_score[b] = adp[b];
-                out_wp[b] = sigmoid_scalar(adp[b] * 8.0f);
+                // 标定到严格 [0, 1] 胜率空间 (adp ∈ [-0.28, 0.30] -> adp * 10 ∈ [-2.8, 3.0] -> sigmoid ∈ [0.06, 0.95])
+                out_wp[b] = sigmoid_scalar(adp[b] * 10.0f);
             }
+        }
+    }
+};
+
+struct SEResBlock1D {
+    Conv1DLayer conv1;
+    Conv1DLayer conv2;
+    LinearLayer se_fc0;
+    LinearLayer se_fc2;
+    bool has_sc = false;
+    Conv1DLayer sc;
+
+    void load(std::ifstream& in, bool is_fp16) {
+        conv1.load(in, is_fp16);
+        conv2.load(in, is_fp16);
+        se_fc0.load(in, false);
+        se_fc2.load(in, false);
+        int flag = 0;
+        in.read(reinterpret_cast<char*>(&flag), sizeof(flag));
+        has_sc = (flag != 0);
+        if (has_sc) sc.load(in, is_fp16);
+    }
+};
+
+struct AlphaDouSeatBidNet {
+    SEResBlock1D blocks[9]; // layer1(0..2), layer2(3..5), layer3(6..8)
+    LinearLayer linear1, linear2, linear3, linear4;
+
+    void load(std::ifstream& in, bool is_fp16) {
+        for (int i = 0; i < 9; ++i) blocks[i].load(in, is_fp16);
+        linear1.load(in, is_fp16);
+        linear2.load(in, is_fp16);
+        linear3.load(in, is_fp16);
+        linear4.load(in, false);
+    }
+
+    // 批量评估 B 个合法叫分动作，z_in 布局为 (B, 5, 54)，输出 out_adp(B) 与 out_wp(B)
+    void forward_batch(const float* z_in, int B, std::vector<float>& out_adp, std::vector<float>& out_wp) const {
+        std::vector<float> h(z_in, z_in + static_cast<size_t>(B) * 5 * 54);
+        std::vector<float> buf1, buf2, sc_buf, col_buf, tmp_out;
+        int cur_L = 54;
+        const int next_L[9] = {27, 27, 27, 14, 14, 14, 7, 7, 7};
+
+        for (int bi = 0; bi < 9; ++bi) {
+            const SEResBlock1D& blk = blocks[bi];
+            const int nL = next_L[bi];
+            const int C = blk.conv2.out_c;
+            conv1d_batch(blk.conv1, h.data(), B, cur_L, buf1, col_buf, tmp_out);
+            mish_inplace(buf1);
+            conv1d_batch(blk.conv2, buf1.data(), B, nL, buf2, col_buf, tmp_out);
+
+            // Squeeze-and-Excitation (AdaptiveAvgPool1d -> fc0 -> ReLU -> fc2 -> Sigmoid)
+            std::vector<float> pool(static_cast<size_t>(B) * C);
+            for (int b = 0; b < B; ++b) {
+                const float* bb = buf2.data() + static_cast<size_t>(b) * C * nL;
+                for (int c = 0; c < C; ++c) {
+                    float s = 0.0f;
+                    const float* row = bb + static_cast<size_t>(c) * nL;
+                    for (int l = 0; l < nL; ++l) s += row[l];
+                    pool[static_cast<size_t>(b) * C + c] = s / static_cast<float>(nL);
+                }
+            }
+            const int C_mid = blk.se_fc0.out_f;
+            std::vector<float> se1(static_cast<size_t>(B) * C_mid), se2(static_cast<size_t>(B) * C);
+            gemm_nt_bias(pool.data(), blk.se_fc0.w.data(), blk.se_fc0.b.data(), se1.data(), B, C, C_mid);
+            relu_inplace(se1);
+            gemm_nt_bias(se1.data(), blk.se_fc2.w.data(), blk.se_fc2.b.data(), se2.data(), B, C_mid, C);
+            for (int b = 0; b < B; ++b) {
+                float* bb = buf2.data() + static_cast<size_t>(b) * C * nL;
+                for (int c = 0; c < C; ++c) {
+                    float scale = sigmoid_scalar(se2[static_cast<size_t>(b) * C + c]);
+                    float* row = bb + static_cast<size_t>(c) * nL;
+                    for (int l = 0; l < nL; ++l) row[l] *= scale;
+                }
+            }
+
+            if (blk.has_sc) {
+                conv1d_batch(blk.sc, h.data(), B, cur_L, sc_buf, col_buf, tmp_out);
+                for (size_t i = 0; i < buf2.size(); ++i) buf2[i] = mish_scalar(buf2[i] + sc_buf[i]);
+            } else {
+                for (size_t i = 0; i < buf2.size(); ++i) buf2[i] = mish_scalar(buf2[i] + h[i]);
+            }
+            h.swap(buf2);
+            cur_L = nL;
+        }
+
+        // flatten (B, 20 * 7 = 140) -> linear1(256) -> linear2(256) -> linear3(128) -> linear4(3)
+        std::vector<float> f1(static_cast<size_t>(B) * 256), f2(static_cast<size_t>(B) * 256);
+        std::vector<float> f3(static_cast<size_t>(B) * 128), f4(static_cast<size_t>(B) * 3);
+        gemm_nt_bias(h.data(), linear1.w.data(), linear1.b.data(), f1.data(), B, 140, 256);
+        leaky_relu_inplace(f1, 0.01f);
+        gemm_nt_bias(f1.data(), linear2.w.data(), linear2.b.data(), f2.data(), B, 256, 256);
+        leaky_relu_inplace(f2, 0.01f);
+        gemm_nt_bias(f2.data(), linear3.w.data(), linear3.b.data(), f3.data(), B, 256, 128);
+        leaky_relu_inplace(f3, 0.01f);
+        gemm_nt_bias(f3.data(), linear4.w.data(), linear4.b.data(), f4.data(), B, 128, 3);
+
+        out_adp.resize(B);
+        out_wp.resize(B);
+        for (int b = 0; b < B; ++b) {
+            float wr = f4[b * 3 + 0];
+            float win = f4[b * 3 + 1];
+            float lose = f4[b * 3 + 2];
+            float wp = (std::tanh(wr) + 1.0f) * 0.5f;
+            out_wp[b] = wp;
+            out_adp[b] = wp * win + (1.0f - wp) * lose;
         }
     }
 };
 
 struct BidModel {
     bool loaded = false;
+    int bid_ver = 0; // 1=BidV1(92MLP), 2=BidV2(Conv+167MLP), 3=AD+SL 异构双雄融合!
+    // v2/v3 Conv1D 视觉主干 (SLBidNet 同构)
+    Conv1DLayer conv1;
+    LinearLayer dense1, dense2, dense3, dense4, dense5;
+    // v1/v2 公共残差策略头 (v1: in_f=92; v2: in_f=167)
     LinearLayer in_proj, res1_a, res1_b, res2_a, res2_b, head_elo, head_wp;
+    // v3 AlphaDou 3 座位 SE-ResNet + 异构融合参数
+    AlphaDouSeatBidNet ad_seat[3];
+    float fusion_bias0 = 0.045f;
+    float fusion_w_sl = 0.50f;
+    float sl_th[3] = {-0.05f, 0.15f, 0.40f};
 
-    void load(std::ifstream& in) {
+    void load(std::ifstream& in, bool is_fp16 = true) {
         int present = 0;
         in.read(reinterpret_cast<char*>(&present), sizeof(present));
+        bid_ver = present;
         loaded = (present != 0);
         if (!loaded) return;
-        in_proj.load(in, false);
-        res1_a.load(in, false);
-        res1_b.load(in, false);
-        res2_a.load(in, false);
-        res2_b.load(in, false);
-        head_elo.load(in, false);
-        head_wp.load(in, false);
+        if (bid_ver == 2 || bid_ver == 3) {
+            conv1.load(in, false);
+            dense1.load(in, is_fp16);
+            dense2.load(in, is_fp16);
+            dense3.load(in, is_fp16);
+            dense4.load(in, is_fp16);
+            dense5.load(in, false);
+        }
+        if (bid_ver == 1 || bid_ver == 2) {
+            in_proj.load(in, false);
+            res1_a.load(in, false);
+            res1_b.load(in, false);
+            res2_a.load(in, false);
+            res2_b.load(in, false);
+            head_elo.load(in, false);
+            head_wp.load(in, false);
+        } else if (bid_ver == 3) {
+            for (int s = 0; s < 3; ++s) ad_seat[s].load(in, false);
+            float fparams[5];
+            in.read(reinterpret_cast<char*>(fparams), sizeof(fparams));
+            fusion_bias0 = fparams[0];
+            fusion_w_sl = fparams[1];
+            sl_th[0] = fparams[2];
+            sl_th[1] = fparams[3];
+            sl_th[2] = fparams[4];
+        }
     }
 
-    void forward(const float feat92[92], float elo_q[4], float wp_probs[2]) const {
+    void forward_head(const float* head_in, int in_dim, float elo_q[4], float wp_probs[2]) const {
         const int H = in_proj.out_f;
         std::vector<float> h(H), t1(H), t2(H);
-        gemm_nt_bias(feat92, in_proj.w.data(), in_proj.b.data(), h.data(), 1, 92, H);
+        gemm_nt_bias(head_in, in_proj.w.data(), in_proj.b.data(), h.data(), 1, in_dim, H);
         for (float& v : h) v = gelu_scalar(v);
 
         gemm_nt_bias(h.data(), res1_a.w.data(), res1_a.b.data(), t1.data(), 1, H, H);
@@ -431,6 +559,102 @@ struct BidModel {
         gemm_nt_bias(h.data(), head_wp.w.data(), head_wp.b.data(), wp_logits, 1, H, 2);
         wp_probs[0] = sigmoid_scalar(wp_logits[0]);
         wp_probs[1] = sigmoid_scalar(wp_logits[1]);
+    }
+
+    float eval_sl_backbone(const uint8_t hand_cnt[15], std::vector<float>& out_h128) const {
+        float xi60[60];
+        for (int k = 0; k < 4; ++k) {
+            for (int r = 0; r < 15; ++r) {
+                xi60[k * 15 + r] = (hand_cnt[r] > k) ? 1.0f : 0.0f;
+            }
+        }
+        float c_in[1020];
+        for (int oc = 0; oc < 16; ++oc) {
+            const float* w_oc = conv1.w.data() + oc * 3;
+            float bias = conv1.b[oc];
+            float* dst = c_in + oc * 60;
+            for (int pos = 0; pos < 60; ++pos) {
+                float acc = bias;
+                if (pos > 0) acc += xi60[pos - 1] * w_oc[0];
+                acc += xi60[pos] * w_oc[1];
+                if (pos + 1 < 60) acc += xi60[pos + 1] * w_oc[2];
+                dst[pos] = (acc >= 0.0f) ? acc : (acc * 0.01f);
+            }
+        }
+        std::memcpy(c_in + 960, xi60, 60 * sizeof(float));
+
+        std::vector<float> d1(1024), d2(512), d3(256);
+        out_h128.resize(128);
+        gemm_nt_bias(c_in, dense1.w.data(), dense1.b.data(), d1.data(), 1, 1020, 1024);
+        leaky_relu_inplace(d1, 0.01f);
+        gemm_nt_bias(d1.data(), dense2.w.data(), dense2.b.data(), d2.data(), 1, 1024, 512);
+        leaky_relu_inplace(d2, 0.01f);
+        gemm_nt_bias(d2.data(), dense3.w.data(), dense3.b.data(), d3.data(), 1, 512, 256);
+        leaky_relu_inplace(d3, 0.01f);
+        gemm_nt_bias(d3.data(), dense4.w.data(), dense4.b.data(), out_h128.data(), 1, 256, 128);
+        leaky_relu_inplace(out_h128, 0.01f);
+        float val1 = 0.0f;
+        gemm_nt_bias(out_h128.data(), dense5.w.data(), dense5.b.data(), &val1, 1, 128, 1);
+        return val1;
+    }
+
+    void forward(
+        const uint8_t hand_cnt[15],
+        int seat,
+        const std::vector<int>& bid_hist,
+        const std::vector<int>& legal_bids,
+        const float feat92[92],
+        float elo_q[4],
+        float wp_probs[2]
+    ) const {
+        if (bid_ver == 1) {
+            forward_head(feat92, 92, elo_q, wp_probs);
+            return;
+        }
+        std::vector<float> h128;
+        float sl_val = eval_sl_backbone(hand_cnt, h128);
+        if (bid_ver == 2) {
+            float inp167[167];
+            std::memcpy(inp167, h128.data(), 128 * sizeof(float));
+            inp167[128] = sl_val;
+            std::memcpy(inp167 + 129, feat92 + 54, 38 * sizeof(float));
+            forward_head(inp167, 167, elo_q, wp_probs);
+            return;
+        }
+        // bid_ver == 3: AlphaDou 3 座位 SE-ResNet + SLBidNet 异构双雄融合 (7,200 局验证双线稳赢!)
+        for (int b = 0; b < 4; ++b) elo_q[b] = -1e9f;
+        wp_probs[0] = 0.5f;
+        wp_probs[1] = 0.5f;
+        float hc54[54];
+        counts_to_54(hand_cnt, hc54);
+        float binfo[3] = {-1.0f, -1.0f, -1.0f};
+        for (size_t j = 0; j < bid_hist.size() && j < 3; ++j) binfo[j] = static_cast<float>(bid_hist[j]);
+
+        const int B = static_cast<int>(legal_bids.size());
+        std::vector<float> z_in(static_cast<size_t>(B) * 5 * 54);
+        for (int i = 0; i < B; ++i) {
+            float* zb = z_in.data() + static_cast<size_t>(i) * 5 * 54;
+            float act = static_cast<float>(legal_bids[i]);
+            for (int k = 0; k < 54; ++k) zb[0 * 54 + k] = act;
+            std::memcpy(zb + 1 * 54, hc54, 54 * sizeof(float));
+            for (int c = 0; c < 3; ++c) {
+                for (int k = 0; k < 54; ++k) zb[(2 + c) * 54 + k] = binfo[c];
+            }
+        }
+        std::vector<float> adp_out, wp_out;
+        ad_seat[seat].forward_batch(z_in.data(), B, adp_out, wp_out);
+        for (int i = 0; i < B; ++i) {
+            int act = legal_bids[i];
+            float qv = adp_out[i];
+            if (act == 0) {
+                qv += fusion_bias0;
+                wp_probs[1] = wp_out[i];
+            } else {
+                qv += fusion_w_sl * 0.10f * (sl_val - sl_th[act - 1]);
+                wp_probs[0] = std::max(wp_probs[0], wp_out[i]);
+            }
+            elo_q[act] = qv;
+        }
     }
 };
 
@@ -480,6 +704,27 @@ struct DouApexWeights {
     float mc_gamma = 0.0f, mc_delta0 = 0.0f;
     int mc_num = 12;
 
+    // v4 扩展: 参数化炸弹态势门控与 ADP 温度 (零硬编码，向下兼容 v1/v2 默认值)
+    float adp_temp = 8.0f;
+    float alpha_no_bomb = 0.12f;
+    float alpha_bomb_ll = 0.35f;
+    float alpha_bomb_fm = 0.30f;
+
+    // v5 扩展: 跨代异构双脑 Field-Time Transformer (FTT-L6, MIT ysyms/HyperDou)
+    bool has_ftt = false;
+    FTTActorEngine ftt_actor;
+    int ftt_rule_mode = 0;     // 0=PurePlay ZeroOOD, 1=Bid123 ZeroOOD
+    float ftt_beta = 0.014f;   // 有界概率融合权重: S = Q_ResNet + ftt_beta * P_FTT
+    float ftt_temp = 1.0f;     // FTT softmax 温度
+    int ftt_top_k = 4;         // ResNet Top-K 精确多微步链式展开数
+
+    // v5 可选扩展: 开局纯胜率网络 OpeningValueNetV6 (2.27 MB BF16) Botzone 胜率制三雄叫分
+    bool has_open_val = false;
+    OpeningValueEngine open_val;
+    float open_w = 0.0f;
+    float open_s2_gain = 0.0f;
+    int open_particles = 32;
+
     bool load_from_file(const std::string& path) {
         std::ifstream in(path, std::ios::binary);
         if (!in.is_open()) return false;
@@ -491,12 +736,25 @@ struct DouApexWeights {
         in.read(reinterpret_cast<char*>(&flags), 4);
         bool is_fp16 = (flags & 1u) != 0;
         for (int i = 0; i < 3; ++i) card[i].load(in, is_fp16);
-        bid.load(in);
+        bid.load(in, is_fp16);
         belief.load(in);
         ens_w_a = 1.0f;
         extra_w.clear();
         extra_cards.clear();
         has_mc_cal = false;
+        adp_temp = 8.0f;
+        alpha_no_bomb = 0.12f;
+        alpha_bomb_ll = 0.35f;
+        alpha_bomb_fm = 0.30f;
+        has_ftt = false;
+        ftt_rule_mode = 0;
+        ftt_beta = 0.014f;
+        ftt_temp = 1.0f;
+        ftt_top_k = 4;
+        has_open_val = false;
+        open_w = 0.0f;
+        open_s2_gain = 0.0f;
+        open_particles = 32;
         if (ver == 2 && in.good()) {
             int hcb = 0;
             float wb = 0.0f;
@@ -540,6 +798,52 @@ struct DouApexWeights {
                 mc_c0 = params[0]; mc_cbid = params[1];
                 mc_cmcwp = params[2]; mc_cmcsc = params[3];
                 mc_gamma = params[4]; mc_delta0 = params[5];
+            }
+            if (ver >= 4 && in.good()) {
+                float gate[4];
+                in.read(reinterpret_cast<char*>(gate), sizeof(gate));
+                if (in.good()) {
+                    adp_temp = gate[0];
+                    alpha_no_bomb = gate[1];
+                    alpha_bomb_ll = gate[2];
+                    alpha_bomb_fm = gate[3];
+                }
+            }
+            if (ver >= 5 && in.good()) {
+                int hftt = 0;
+                in.read(reinterpret_cast<char*>(&hftt), 4);
+                if (hftt != 0 && in.good()) {
+                    if (!ftt_actor.load_from_stream(in)) return false;
+                    int fmode = 0, ftopk = 4;
+                    float fbeta = 0.020f, ftemp = 1.0f;
+                    in.read(reinterpret_cast<char*>(&fmode), 4);
+                    in.read(reinterpret_cast<char*>(&fbeta), 4);
+                    in.read(reinterpret_cast<char*>(&ftemp), 4);
+                    in.read(reinterpret_cast<char*>(&ftopk), 4);
+                    if (in.good()) {
+                        has_ftt = true;
+                        ftt_rule_mode = fmode;
+                        ftt_beta = fbeta;
+                        ftt_temp = ftemp;
+                        ftt_top_k = ftopk;
+                    }
+                }
+                int hop = 0;
+                in.read(reinterpret_cast<char*>(&hop), 4);
+                if (in.good() && hop != 0) {
+                    if (!open_val.load_from_stream(in)) return false;
+                    float ow = 0.0f, os2 = 0.0f;
+                    int opart = 32;
+                    in.read(reinterpret_cast<char*>(&ow), 4);
+                    in.read(reinterpret_cast<char*>(&os2), 4);
+                    in.read(reinterpret_cast<char*>(&opart), 4);
+                    if (in.good()) {
+                        has_open_val = true;
+                        open_w = ow;
+                        open_s2_gain = os2;
+                        open_particles = opart;
+                    }
+                }
             }
         }
         return in.good() || in.eof();

@@ -7,7 +7,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CPP_DIR = os.path.join(ROOT, "cpp")
 OUT_PATH = os.path.join(ROOT, "bot", "dou_apex_botzone.cpp")
 
-HEADERS = ["rules.hpp", "mini_json.hpp", "nn_engine.hpp", "endgame_solver.hpp"]
+HEADERS = ["rules.hpp", "mini_json.hpp", "fsm134.hpp", "ftt_engine.hpp", "open_value_engine.hpp", "nn_engine.hpp", "endgame_solver.hpp"]
 
 
 def strip_local_includes(code: str) -> str:
@@ -16,7 +16,7 @@ def strip_local_includes(code: str) -> str:
         s = line.strip()
         if s == "#pragma once":
             continue
-        if re.match(r'^#include\s+"(rules|mini_json|nn_engine|endgame_solver)\.hpp"$', s):
+        if re.match(r'^#include\s+"(rules|mini_json|fsm134|ftt_engine|open_value_engine|nn_engine|endgame_solver)\.hpp"$', s):
             continue
         lines.append(line)
     return "\n".join(lines) + "\n"
@@ -26,7 +26,12 @@ def main():
     os.makedirs(os.path.dirname(OUT_PATH), exist_ok=True)
     parts = [
         "// ==========================================================================\n"
-        "// DouApex: Botzone FightTheLandlord2 RL + Equilibrium Bid + Endgame Solver\n"
+        "// DouApex v4: Botzone FightTheLandlord2 Cross-Gen Dual-Brain AI\n"
+        "//   - Brain A: Field-Time Transformer (FTT-L6, 134-FSM, BF16)\n"
+        "//     Ported & adapted from ysyms/HyperDou (MIT License, Copyright (c) 2026 ysyms)\n"
+        "//   - Brain B: 1B-Game Conv1D ResNet 2.0 + Bounded Probability Ensemble\n"
+        "//   - Auction: AlphaDou 3-Seat SE-ResNet + SLBid Heterogeneous Fusion\n"
+        "//   - Endgame: BeliefNet v3 + EndgameSolver v4 Exact Alpha-Beta + Lock Solver\n"
         "// Auto-bundled single-file C++17 source for Botzone cpp17 (G++ 7.2.0 -O2)\n"
         "// ==========================================================================\n"
     ]

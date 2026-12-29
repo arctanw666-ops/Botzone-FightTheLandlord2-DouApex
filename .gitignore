@@ -18,6 +18,11 @@ checkpoints/bid_net_s*.ckpt
 checkpoints/bid_net_v2.ckpt
 checkpoints/ablation_*.bin
 checkpoints/dou_apex_v2_2m.bin
+checkpoints/dou_apex_v3.bin
+checkpoints/dou_apex_v3a.bin
+checkpoints/dou_apex_v4.bin
+checkpoints/card_wp_v3_frozen/
+checkpoints/cf_adapter_v3/
 CHECKPOINT_RESUME.md
 _tmp/
 .vscode/
