@@ -762,6 +762,7 @@ inline std::string escape_str(const std::string& s) {
 // 4. IEEE 754 FP16 查表极速解码（总权重文件仅 ~23 MB，加载耗时 < 50ms）
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -984,6 +985,12 @@ inline float sigmoid_scalar(float x) {
     }
 }
 
+inline float logit_scalar(float p) {
+    if (p < 1e-4f) p = 1e-4f;
+    if (p > 1.0f - 1e-4f) p = 1.0f - 1e-4f;
+    return std::log(p / (1.0f - p));
+}
+
 // =========================================================================
 // 三个网络定义: ResnetCardModel / BidModel / BeliefModel
 // =========================================================================
@@ -1021,7 +1028,8 @@ struct ResnetCardModel {
         const float* x_base15,
         int B,
         std::vector<float>& out_score,
-        std::vector<float>& out_wp
+        std::vector<float>& out_wp,
+        float alpha_override = -1.0f
     ) const {
         // Shared Prefix Conv1 优化：对公共的 39 通道 (ic = 1..39) 仅卷积 1 次，得到 base_c1(80, 27)！
         const int L1 = 27;
@@ -1122,11 +1130,12 @@ struct ResnetCardModel {
         if (has_wp) {
             std::vector<float> wp_logit(static_cast<size_t>(B));
             gemm_nt_bias(f3.data(), wp_head.w.data(), wp_head.b.data(), wp_logit.data(), B, 256, 1);
+            float eff_a = (alpha_override >= 0.0f) ? alpha_override : wp_alpha;
             for (int b = 0; b < B; ++b) {
                 float wp = sigmoid_scalar(wp_logit[b]);
                 float adp_p = sigmoid_scalar(adp[b] * 8.0f);
                 out_wp[b] = wp;
-                out_score[b] = wp_alpha * wp + (1.0f - wp_alpha) * adp_p;
+                out_score[b] = eff_a * wp + (1.0f - eff_a) * adp_p;
             }
         } else {
             for (int b = 0; b < B; ++b) {
@@ -1210,9 +1219,20 @@ struct BeliefModel {
 };
 
 struct DouApexWeights {
-    ResnetCardModel card[3]; // 0=landlord, 1=landlord_down, 2=landlord_up
+    ResnetCardModel card[3];   // 主模型 A: 0=landlord, 1=landlord_down, 2=landlord_up
     BidModel bid;
     BeliefModel belief;
+
+    // v2/v3 扩展: 通用多模型异构集成 (支持双模型或三模型: WP-ResNet + VRPO-v2 + VRPO-r1)
+    float ens_w_a = 1.0f;
+    std::vector<float> extra_w;
+    std::vector<std::array<ResnetCardModel, 3>> extra_cards;
+
+    // v2/v3 扩展: 去偏置标定蒙特卡洛底牌叫分参数 (Debiased MC Auction)
+    bool has_mc_cal = false;
+    float mc_c0 = 0.0f, mc_cbid = 1.0f, mc_cmcwp = 0.0f, mc_cmcsc = 0.0f;
+    float mc_gamma = 0.0f, mc_delta0 = 0.0f;
+    int mc_num = 12;
 
     bool load_from_file(const std::string& path) {
         std::ifstream in(path, std::ios::binary);
@@ -1227,6 +1247,55 @@ struct DouApexWeights {
         for (int i = 0; i < 3; ++i) card[i].load(in, is_fp16);
         bid.load(in);
         belief.load(in);
+        ens_w_a = 1.0f;
+        extra_w.clear();
+        extra_cards.clear();
+        has_mc_cal = false;
+        if (ver == 2 && in.good()) {
+            int hcb = 0;
+            float wb = 0.0f;
+            in.read(reinterpret_cast<char*>(&hcb), 4);
+            in.read(reinterpret_cast<char*>(&wb), 4);
+            if (hcb != 0) {
+                ens_w_a = 1.0f - wb;
+                extra_w.push_back(wb);
+                extra_cards.emplace_back();
+                for (int i = 0; i < 3; ++i) extra_cards.back()[i].load(in, is_fp16);
+            }
+            int hmc = 0;
+            in.read(reinterpret_cast<char*>(&hmc), 4);
+            has_mc_cal = (hmc != 0);
+            if (has_mc_cal) {
+                float params[6];
+                in.read(reinterpret_cast<char*>(params), sizeof(params));
+                in.read(reinterpret_cast<char*>(&mc_num), 4);
+                mc_c0 = params[0]; mc_cbid = params[1];
+                mc_cmcwp = params[2]; mc_cmcsc = params[3];
+                mc_gamma = params[4]; mc_delta0 = params[5];
+            }
+        } else if (ver >= 3 && in.good()) {
+            int num_extra = 0;
+            in.read(reinterpret_cast<char*>(&num_extra), 4);
+            in.read(reinterpret_cast<char*>(&ens_w_a), 4);
+            for (int e = 0; e < num_extra; ++e) {
+                float we = 0.0f;
+                in.read(reinterpret_cast<char*>(&we), 4);
+                extra_w.push_back(we);
+                extra_cards.emplace_back();
+                for (int i = 0; i < 3; ++i) extra_cards.back()[i].load(in, is_fp16);
+            }
+            int hmc = 0;
+            in.read(reinterpret_cast<char*>(&hmc), 4);
+            has_mc_cal = (hmc != 0);
+            if (has_mc_cal) {
+                float params[6];
+                in.read(reinterpret_cast<char*>(params), sizeof(params));
+                in.read(reinterpret_cast<char*>(&mc_num), 4);
+                mc_c0 = params[0]; mc_cbid = params[1];
+                mc_cmcwp = params[2]; mc_cmcsc = params[3];
+                mc_gamma = params[4]; mc_delta0 = params[5];
+            }
+        }
         return in.good() || in.eof();
     }
 };
@@ -1490,7 +1559,7 @@ class GuaranteedLockSolver {
         if (total == 0) return 0;
         Move all = identify_move_from_counts(hand);
         if (all.type != MT_INVALID && all.type != MT_PASS) return 1;
-        if (max_depth <= 1 || calls >= 800) return 0;
+        if (max_depth <= 1 || calls >= 1200) return 0;
 
         uint64_t hk = hand_key(hand);
         auto it = memo.find(hk);
@@ -1552,7 +1621,7 @@ public:
             if (m.type == MT_PASS) continue;
             if (!is_unbeatable_against_union(m, opp_union, max_enemy_cards)) continue;
             for (int r = 0; r < 15; ++r) hand[r] -= m.c[r];
-            int sub = dfs_free(hand, my_total - m.cnt, opp_union, max_enemy_cards, 5, calls, memo);
+            int sub = dfs_free(hand, my_total - m.cnt, opp_union, max_enemy_cards, 6, calls, memo);
             for (int r = 0; r < 15; ++r) hand[r] += m.c[r];
             if (sub > 0 && sub + 1 < best_steps) {
                 best_steps = sub + 1;
@@ -1593,39 +1662,40 @@ struct ZobristTable {
 
 struct TTEntry {
     uint64_t key;
+    uint16_t gen;
     int8_t val; // +1 = 地主胜, -1 = 农民胜, 0 = 空
+    uint8_t pad;
 };
 
 class ExactEndgameSolver {
-    static constexpr size_t TT_SIZE = 1 << 19; // 524,288 slots (~8 MB)
+    static constexpr size_t TT_SIZE = 1 << 20; // 1,048,576 slots (~16 MB，低碰撞高命中！)
     static constexpr size_t TT_MASK = TT_SIZE - 1;
     static constexpr int MAX_PLY = 96;
 
     ZobristTable zob_;
     std::vector<TTEntry> tt_;
     std::vector<Move> move_pool_[MAX_PLY]; // 预分配按深度复用的动作池，搜索零堆分配！
+    uint16_t killer_[MAX_PLY][2];          // 同层杀手着法缓存 (引发剪枝动作优先尝试!)
+    int hist_[18][16];                     // History Heuristic 历史剪枝启发表 (type x rank)
+    uint16_t gen_ = 0;
 
     int landlord_ = 0;
-    int node_limit_ = 80000;
+    int node_limit_ = 120000;
     int nodes_ = 0;
     bool aborted_ = false;
     std::chrono::steady_clock::time_point deadline_;
 
-    inline uint64_t compute_hash(
-        const Hand hands[3],
-        int curr,
-        uint8_t lt,
-        uint8_t lr,
-        uint8_t ll,
-        int pass_streak
-    ) const {
-        uint64_t h = zob_.turn_hash[curr];
+    static inline uint16_t encode_move_sig(const Move& m) {
+        return static_cast<uint16_t>((static_cast<uint16_t>(m.type) << 8) |
+                                     (static_cast<uint16_t>(m.rank & 0x0F) << 4) |
+                                     static_cast<uint16_t>(m.len & 0x0F));
+    }
+
+    inline uint64_t compute_cards_hash(const Hand hands[3]) const {
+        uint64_t h = 0;
         for (int s = 0; s < 3; ++s)
             for (int r = 0; r < 15; ++r)
                 h ^= zob_.card_hash[s][r][hands[s].c[r]];
-        if (lt != MT_PASS) {
-            h ^= zob_.last_type_hash[lt] ^ zob_.last_rank_hash[lr] ^ zob_.last_len_hash[ll] ^ zob_.pass_hash[pass_streak];
-        }
         return h;
     }
 
@@ -1637,7 +1707,8 @@ class ExactEndgameSolver {
         uint8_t ll,
         int last_seat,
         int pass_streak,
-        int ply
+        int ply,
+        uint64_t cards_hash
     ) {
         if ((++nodes_ & 1023) == 0) {
             if (nodes_ >= node_limit_ || std::chrono::steady_clock::now() >= deadline_) {
@@ -1653,7 +1724,7 @@ class ExactEndgameSolver {
         uint8_t eff_ll = (eff_lt == MT_PASS) ? 0 : ll;
         int eff_ps = (eff_lt == MT_PASS) ? 0 : pass_streak;
 
-        // 1. 自由出牌时快速检测：一手出完 OR 火箭 + 剩余一手出完！
+        // 1. 自由出牌时快速检测：一手出完 OR 火箭+一手出完 OR 无敌大炸弹/最大单对+一手出完！
         if (eff_lt == MT_PASS) {
             Move all = identify_move_from_counts(hands[curr].c);
             if (all.type != MT_INVALID && all.type != MT_PASS) {
@@ -1668,83 +1739,191 @@ class ExactEndgameSolver {
                     return is_max ? 1 : -1;
                 }
             }
+            if (hands[curr].total > 2) {
+                int o1 = (curr + 1) % 3, o2 = (curr + 2) % 3;
+                bool opp_rocket = (hands[o1].c[13] && hands[o1].c[14]) || (hands[o2].c[13] && hands[o2].c[14]);
+                if (!opp_rocket) {
+                    int max_opp_bomb = -1;
+                    for (int r = 12; r >= 0; --r) {
+                        if (hands[o1].c[r] == 4 || hands[o2].c[r] == 4) { max_opp_bomb = r; break; }
+                    }
+                    if (hands[curr].total > 4) {
+                        for (int r = 12; r > max_opp_bomb; --r) {
+                            if (hands[curr].c[r] == 4) {
+                                uint8_t rem[15];
+                                std::memcpy(rem, hands[curr].c, 15);
+                                rem[r] = 0;
+                                Move rem_all = identify_move_from_counts(rem);
+                                if (rem_all.type != MT_INVALID && rem_all.type != MT_PASS) {
+                                    return is_max ? 1 : -1;
+                                }
+                            }
+                        }
+                    }
+                    if (max_opp_bomb < 0) {
+                        int max_opp_s = -1, max_opp_p = -1;
+                        for (int r = 14; r >= 0; --r) {
+                            if (hands[o1].c[r] >= 1 || hands[o2].c[r] >= 1) { max_opp_s = r; break; }
+                        }
+                        for (int r = 12; r >= 0; --r) {
+                            if (hands[o1].c[r] >= 2 || hands[o2].c[r] >= 2) { max_opp_p = r; break; }
+                        }
+                        for (int r = 14; r > max_opp_s; --r) {
+                            if (hands[curr].c[r] >= 1) {
+                                uint8_t rem[15];
+                                std::memcpy(rem, hands[curr].c, 15);
+                                rem[r] -= 1;
+                                Move rem_all = identify_move_from_counts(rem);
+                                if (rem_all.type != MT_INVALID && rem_all.type != MT_PASS) {
+                                    return is_max ? 1 : -1;
+                                }
+                            }
+                        }
+                        if (hands[curr].total > 2) {
+                            for (int r = 12; r > max_opp_p; --r) {
+                                if (hands[curr].c[r] >= 2) {
+                                    uint8_t rem[15];
+                                    std::memcpy(rem, hands[curr].c, 15);
+                                    rem[r] -= 2;
+                                    Move rem_all = identify_move_from_counts(rem);
+                                    if (rem_all.type != MT_INVALID && rem_all.type != MT_PASS) {
+                                        return is_max ? 1 : -1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
 
-        // 2. 查共享 Zobrist 置换表
-        uint64_t hkey = compute_hash(hands, curr, eff_lt, eff_lr, eff_ll, eff_ps);
+        // 2. O(1) 增量查共享 Zobrist 世代置换表
+        uint64_t hkey = cards_hash ^ zob_.turn_hash[curr];
+        if (eff_lt != MT_PASS) {
+            hkey ^= zob_.last_type_hash[eff_lt] ^ zob_.last_rank_hash[eff_lr] ^ zob_.last_len_hash[eff_ll] ^ zob_.pass_hash[eff_ps];
+        }
         TTEntry& slot = tt_[hkey & TT_MASK];
-        if (slot.val != 0 && slot.key == hkey) {
+        if (slot.gen == gen_ && slot.val != 0 && slot.key == hkey) {
             return slot.val;
         }
 
         // 3. 零分配生成合法动作
         std::vector<Move>& moves = move_pool_[ply];
         generate_legal_moves(hands[curr].c, eff_lt, eff_lr, eff_ll, moves, true);
+        const size_t M = moves.size();
 
         // 4. 极速检查一步出完
-        for (const auto& m : moves) {
-            if (m.cnt == hands[curr].total && m.type != MT_PASS) {
+        for (size_t i = 0; i < M; ++i) {
+            if (moves[i].cnt == hands[curr].total && moves[i].type != MT_PASS) {
                 int res = is_max ? 1 : -1;
                 slot.key = hkey;
+                slot.gen = gen_;
                 slot.val = static_cast<int8_t>(res);
                 return res;
             }
         }
 
-        // 5. 启发式动作排序（强剪枝顺序）
+        // 5. 单次预计算启发式分 + 同层 Killer Move 优先 + 惰性选择排序 (Lazy Move Picking, 剪枝零冗余排序!)
         bool teammate_leading = (!is_max && eff_lt != MT_PASS && last_seat != landlord_);
         int enemy_min_cards = is_max
             ? std::min(hands[(landlord_ + 1) % 3].total, hands[(landlord_ + 2) % 3].total)
             : hands[landlord_].total;
+        int mate_cards = 99;
+        if (!is_max) {
+            int mate = (curr == (landlord_ + 1) % 3) ? (landlord_ + 2) % 3 : (landlord_ + 1) % 3;
+            mate_cards = hands[mate].total;
+        }
+        const uint16_t k0 = killer_[ply][0];
+        const uint16_t k1 = killer_[ply][1];
 
-        auto move_order_key = [&](const Move& m) -> int {
+        int score_arr[512];
+        const bool use_stack = (M <= 512);
+        std::vector<int> score_heap;
+        int* sc_ptr = score_arr;
+        if (!use_stack) {
+            score_heap.resize(M);
+            sc_ptr = score_heap.data();
+        }
+
+        for (size_t i = 0; i < M; ++i) {
+            const Move& m = moves[i];
+            int score = 0;
             if (m.type == MT_PASS) {
-                if (teammate_leading) return 600;
-                if (enemy_min_cards <= 2) return -600;
-                return -50;
-            }
-            int score = static_cast<int>(m.cnt) * 45;
-            if (m.type == MT_BOMB || m.type == MT_ROCKET) {
-                score -= (enemy_min_cards <= 4 ? 10 : 140);
-            }
-            if (eff_lt == MT_PASS) {
-                score -= static_cast<int>(m.rank) * 3;
-                // 若对手报单，尽量不先出小单张
-                if (enemy_min_cards == 1 && m.type == MT_SINGLE) score -= 200;
-                // 若队友报单且自己是农民，优先喂极小单张！
-                if (!is_max) {
-                    int mate = (curr == (landlord_ + 1) % 3) ? (landlord_ + 2) % 3 : (landlord_ + 1) % 3;
-                    if (hands[mate].total == 1 && m.type == MT_SINGLE && m.rank <= 7) score += 350;
-                }
+                if (teammate_leading) score = 650;
+                else if (enemy_min_cards <= 2) score = -650;
+                else score = -50;
             } else {
-                if (enemy_min_cards <= 2) score += static_cast<int>(m.rank) * 5;
-                else score -= static_cast<int>(m.rank) * 2;
+                score = static_cast<int>(m.cnt) * 45;
+                if (m.type == MT_BOMB || m.type == MT_ROCKET) {
+                    score -= (enemy_min_cards <= 4 ? 10 : 140);
+                }
+                if (eff_lt == MT_PASS) {
+                    score -= static_cast<int>(m.rank) * 3;
+                    if (enemy_min_cards == 1 && m.type == MT_SINGLE) score -= 240;
+                    if (mate_cards == 1 && m.type == MT_SINGLE && m.rank <= 7) score += 500 - static_cast<int>(m.rank) * 15;
+                } else {
+                    if (enemy_min_cards <= 2) score += static_cast<int>(m.rank) * 6;
+                    else score -= static_cast<int>(m.rank) * 2;
+                }
             }
-            return score;
-        };
-
-        std::sort(moves.begin(), moves.end(), [&](const Move& a, const Move& b) {
-            return move_order_key(a) > move_order_key(b);
-        });
+            if (m.type != MT_PASS) {
+                uint16_t sig = encode_move_sig(m);
+                if (sig == k0) score += 450;
+                else if (sig == k1) score += 280;
+                if (m.type < 18 && m.rank < 16) score += std::min(300, hist_[m.type][m.rank]);
+            }
+            sc_ptr[i] = score;
+        }
 
         int nxt = (curr + 1) % 3;
         bool has_unknown = false;
 
-        for (size_t i = 0; i < moves.size(); ++i) {
+        for (size_t i = 0; i < M; ++i) {
+            // 惰性选择第 i 优动作（仅 O(M-i) 扫描，一旦前 1~2 步剪枝直接返回，省去全量排序！）
+            size_t best_j = i;
+            int best_s = sc_ptr[i];
+            for (size_t j = i + 1; j < M; ++j) {
+                if (sc_ptr[j] > best_s) {
+                    best_s = sc_ptr[j];
+                    best_j = j;
+                }
+            }
+            if (best_j != i) {
+                std::swap(moves[i], moves[best_j]);
+                std::swap(sc_ptr[i], sc_ptr[best_j]);
+            }
+
             const Move m = moves[i];
             int val = 0;
             if (m.type == MT_PASS) {
-                val = ab_search(hands, nxt, eff_lt, eff_lr, eff_ll, last_seat, eff_ps + 1, ply + 1);
+                val = ab_search(hands, nxt, eff_lt, eff_lr, eff_ll, last_seat, eff_ps + 1, ply + 1, cards_hash);
             } else {
+                uint64_t next_ch = cards_hash;
+                for (int r = 0; r < 15; ++r) {
+                    if (m.c[r] > 0) {
+                        uint8_t oc = hands[curr].c[r];
+                        uint8_t nc = static_cast<uint8_t>(oc - m.c[r]);
+                        next_ch ^= zob_.card_hash[curr][r][oc] ^ zob_.card_hash[curr][r][nc];
+                    }
+                }
                 hands[curr].apply_move(m);
-                val = ab_search(hands, nxt, m.type, m.rank, m.len, curr, 0, ply + 1);
+                val = ab_search(hands, nxt, m.type, m.rank, m.len, curr, 0, ply + 1, next_ch);
                 hands[curr].undo_move(m);
             }
             if (aborted_) return 0;
             if (val == 0) {
                 has_unknown = true;
             } else if ((is_max && val == 1) || (!is_max && val == -1)) {
+                if (m.type != MT_PASS) {
+                    uint16_t sig = encode_move_sig(m);
+                    if (sig != killer_[ply][0]) {
+                        killer_[ply][1] = killer_[ply][0];
+                        killer_[ply][0] = sig;
+                    }
+                    if (m.type < 18 && m.rank < 16) hist_[m.type][m.rank] += 8;
+                }
                 slot.key = hkey;
+                slot.gen = gen_;
                 slot.val = static_cast<int8_t>(val);
                 return val;
             }
@@ -1753,18 +1932,30 @@ class ExactEndgameSolver {
         if (has_unknown) return 0;
         int lose_val = is_max ? -1 : 1;
         slot.key = hkey;
+        slot.gen = gen_;
         slot.val = static_cast<int8_t>(lose_val);
         return lose_val;
     }
 
 public:
     ExactEndgameSolver() : tt_(TT_SIZE) {
+        std::memset(tt_.data(), 0, tt_.size() * sizeof(TTEntry));
+        std::memset(killer_, 0xFF, sizeof(killer_));
+        std::memset(hist_, 0, sizeof(hist_));
         for (int i = 0; i < MAX_PLY; ++i) move_pool_[i].reserve(128);
     }
 
-    // 针对一个确定化世界初始化一次共享置换表，所有候选动作共享缓存！(提速 3~5x!)
+    // 世代号零清零开销切换世界（省去每世界 16MB memset！跨候选共享全部已解子树！）
     void begin_world(int landlord_seat) {
-        std::memset(tt_.data(), 0, tt_.size() * sizeof(TTEntry));
+        if (++gen_ == 0) {
+            std::memset(tt_.data(), 0, tt_.size() * sizeof(TTEntry));
+            gen_ = 1;
+        }
+        std::memset(killer_, 0xFF, sizeof(killer_));
+        // 历史启发表轻量衰减（保留同一局内跨世界的强着法排序记忆！）
+        for (int t = 0; t < 18; ++t)
+            for (int r = 0; r < 16; ++r)
+                hist_[t][r] >>= 1;
         landlord_ = landlord_seat;
     }
 
@@ -1791,10 +1982,12 @@ public:
         int nxt = (my_seat + 1) % 3;
         int raw = 0;
         if (cand_move.type == MT_PASS) {
-            raw = ab_search(hands, nxt, last_t, last_r, last_l, last_seat, pass_streak + 1, 0);
+            uint64_t ch = compute_cards_hash(hands);
+            raw = ab_search(hands, nxt, last_t, last_r, last_l, last_seat, pass_streak + 1, 0, ch);
         } else {
             hands[my_seat].apply_move(cand_move);
-            raw = ab_search(hands, nxt, cand_move.type, cand_move.rank, cand_move.len, my_seat, 0, 0);
+            uint64_t ch = compute_cards_hash(hands);
+            raw = ab_search(hands, nxt, cand_move.type, cand_move.rank, cand_move.len, my_seat, 0, 0, ch);
         }
         if (raw == 0) return 0;
         bool i_am_ll = (my_seat == landlord_);
@@ -1890,6 +2083,7 @@ inline void sample_opponent_hands(
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -1999,27 +2193,28 @@ struct PlayState {
         }
     }
 
-    void encode_resnet_base(float z_base39[39 * 54]) const {
+    void encode_resnet_base_for(
+        int view_seat,
+        const uint8_t view_hand[15],
+        const uint8_t view_other[15],
+        float z_base39[39 * 54]
+    ) const {
         std::memset(z_base39, 0, 39 * 54 * sizeof(float));
         int ll = landlord;
         int ld = (ll + 1) % 3;
         int lu = (ll + 2) % 3;
 
-        // ch 0: 剩余张数 one-hot (landlord 20, landlord_up 17, landlord_down 17)
         if (cards_left[ll] >= 1 && cards_left[ll] <= 20) z_base39[cards_left[ll] - 1] = 1.0f;
         if (cards_left[lu] >= 1 && cards_left[lu] <= 17) z_base39[20 + cards_left[lu] - 1] = 1.0f;
         if (cards_left[ld] >= 1 && cards_left[ld] <= 17) z_base39[37 + cards_left[ld] - 1] = 1.0f;
 
-        uint8_t other_cnt[15];
-        get_other_cnt(other_cnt);
-        counts_to_54(my_cnt, z_base39 + 1 * 54);
-        counts_to_54(other_cnt, z_base39 + 2 * 54);
+        counts_to_54(view_hand, z_base39 + 1 * 54);
+        counts_to_54(view_other, z_base39 + 2 * 54);
         counts_to_54(pub_cnt, z_base39 + 3 * 54);
         counts_to_54(played_cnt[ll], z_base39 + 4 * 54);
         counts_to_54(played_cnt[lu], z_base39 + 5 * 54);
         counts_to_54(played_cnt[ld], z_base39 + 6 * 54);
 
-        // ch 7..38: 最近 32 步历史（倒序，左侧未填充槽位填 -1.0f）
         for (int i = 7 * 54; i < 39 * 54; ++i) z_base39[i] = -1.0f;
         int h_total = static_cast<int>(history.size());
         int h_len = std::min(32, h_total);
@@ -2027,6 +2222,33 @@ struct PlayState {
         for (int idx = 0; idx < h_len; ++idx) {
             const Move& mv = history[h_total - 1 - idx].second;
             counts_to_54(mv.c, z_base39 + (7 + start_slot + idx) * 54);
+        }
+        (void)view_seat;
+    }
+
+    void encode_resnet_base(float z_base39[39 * 54]) const {
+        uint8_t other_cnt[15];
+        get_other_cnt(other_cnt);
+        encode_resnet_base_for(my_seat, my_cnt, other_cnt, z_base39);
+    }
+
+    // 在模拟世界中推进一步规范动作（无需维护具体花色 card_ids，极速！）
+    void record_sim_move(int seat, const Move& m, uint8_t sim_hands[3][15]) {
+        history.push_back({seat, m});
+        if (m.type == MT_PASS) {
+            pass_streak++;
+        } else {
+            pass_streak = 0;
+            last_type = m.type;
+            last_rank = m.rank;
+            last_len = m.len;
+            last_seat = seat;
+            if (m.type == MT_BOMB || m.type == MT_ROCKET) bomb_count++;
+            for (int r = 0; r < 15; ++r) {
+                played_cnt[seat][r] += m.c[r];
+                sim_hands[seat][r] -= m.c[r];
+            }
+            cards_left[seat] -= m.cnt;
         }
     }
 
@@ -2129,14 +2351,90 @@ class DouApexEngine {
     GuaranteedLockSolver lock_solver_;
     ExactEndgameSolver endgame_solver_;
     bool loaded_ = false;
+    int eg_cap_ = 30; // 残局 PIMC 触发总牌数上限 (黄金甜点30; 0=关闭PIMC, -1=关闭全部搜索)
 
 public:
+    void set_eg_cap(int cap) { eg_cap_ = cap; }
     bool init(const std::string& weight_path) {
         loaded_ = w_.load_from_file(weight_path);
         return loaded_;
     }
 
-    // 叫分决策：自研均衡叫分网络 BotzoneBidNet + 蒙特卡洛底牌 LandlordResNet 胜率精校
+    // 统一多模型集成推理（支持单模 / 双模 / 三模 + AlphaDou 炸弹态势自适应 alpha 门控 + 大分支 Top-32 防 TLE）
+    void eval_card_ensemble(
+        int ridx,
+        const float* z_base39,
+        const float* act54,
+        int N,
+        std::vector<float>& out_scores,
+        std::vector<float>& out_wps,
+        float alpha_override = -1.0f
+    ) const {
+        const float* x_vec = (ridx == 0) ? X_LANDLORD : X_FARMER;
+        w_.card[ridx].forward_batch(z_base39, act54, x_vec, N, out_scores, out_wps, alpha_override);
+        if (!w_.extra_cards.empty()) {
+            float wa = w_.ens_w_a;
+            if (N <= 48) {
+                for (int i = 0; i < N; ++i) {
+                    out_scores[i] *= wa;
+                    out_wps[i] *= wa;
+                }
+                std::vector<float> sc_e, wp_e;
+                for (size_t e = 0; e < w_.extra_cards.size(); ++e) {
+                    float we = w_.extra_w[e];
+                    if (we <= 1e-4f) continue;
+                    w_.extra_cards[e][ridx].forward_batch(z_base39, act54, x_vec, N, sc_e, wp_e, alpha_override);
+                    for (int i = 0; i < N; ++i) {
+                        out_scores[i] += we * sc_e[i];
+                        out_wps[i] += we * wp_e[i];
+                    }
+                }
+            } else {
+                constexpr int TOP_K = 32;
+                std::vector<int> ord(N);
+                for (int i = 0; i < N; ++i) ord[i] = i;
+                std::partial_sort(ord.begin(), ord.begin() + TOP_K, ord.end(), [&](int a, int b) {
+                    return out_scores[a] > out_scores[b];
+                });
+                std::vector<float> sub_act(static_cast<size_t>(TOP_K) * 54);
+                for (int k = 0; k < TOP_K; ++k) {
+                    std::memcpy(sub_act.data() + static_cast<size_t>(k) * 54,
+                                act54 + static_cast<size_t>(ord[k]) * 54, 54 * sizeof(float));
+                }
+                std::vector<float> sub_sc(TOP_K), sub_wp(TOP_K);
+                for (int k = 0; k < TOP_K; ++k) {
+                    sub_sc[k] = out_scores[ord[k]] * wa;
+                    sub_wp[k] = out_wps[ord[k]] * wa;
+                }
+                std::vector<float> sc_e, wp_e;
+                for (size_t e = 0; e < w_.extra_cards.size(); ++e) {
+                    float we = w_.extra_w[e];
+                    if (we <= 1e-4f) continue;
+                    w_.extra_cards[e][ridx].forward_batch(z_base39, sub_act.data(), x_vec, TOP_K, sc_e, wp_e, alpha_override);
+                    for (int k = 0; k < TOP_K; ++k) {
+                        sub_sc[k] += we * sc_e[k];
+                        sub_wp[k] += we * wp_e[k];
+                    }
+                }
+                for (int i = 0; i < N; ++i) out_scores[i] -= 10.0f;
+                for (int k = 0; k < TOP_K; ++k) {
+                    out_scores[ord[k]] = sub_sc[k];
+                    out_wps[ord[k]] = sub_wp[k];
+                }
+            }
+        }
+    }
+
+    // AlphaDou 炸弹态势检测：判断己方手牌或未出外牌中是否存在潜在炸弹或火箭
+    static bool has_potential_bomb(const uint8_t my_cnt[15], const uint8_t other_cnt[15]) {
+        if ((my_cnt[13] && my_cnt[14]) || (other_cnt[13] && other_cnt[14])) return true;
+        for (int r = 0; r < 13; ++r) {
+            if (my_cnt[r] == 4 || other_cnt[r] == 4) return true;
+        }
+        return false;
+    }
+
+    // 叫分决策：自研均衡叫分网络 BotzoneBidNet + 去偏置 Platt 标定蒙特卡洛底牌模拟
     int decide_bid(
         const std::vector<int>& own_ids,
         const std::vector<int>& bid_hist,
@@ -2162,6 +2460,96 @@ public:
         float elo_q[4], wp_probs[2];
         w_.bid.forward(feat92, elo_q, wp_probs);
 
+        float p_bid = wp_probs[0];
+        float p_cal = p_bid;
+        int mc_done = 0;
+
+        // 若启用了经过 12,288 局验证的去偏置 MC 底牌模拟，则利用首回合充裕预算精校地主胜率
+        if (w_.has_mc_cal && (w_.mc_gamma > 1e-4f || std::fabs(w_.mc_delta0) > 1e-4f)) {
+            if (w_.mc_gamma > 1e-4f && w_.mc_num > 0) {
+                static const uint8_t FULL_D[15] = {4,4,4,4,4,4,4,4,4,4,4,4,4,1,1};
+                uint8_t rem_pool[40];
+                int rem_n = 0;
+                uint32_t hseed = 2026u;
+                for (int r = 0; r < 15; ++r) {
+                    hseed = hseed * 131u + static_cast<uint32_t>(cnt[r] + 1);
+                    int left_r = static_cast<int>(FULL_D[r]) - static_cast<int>(cnt[r]);
+                    for (int k = 0; k < left_r; ++k) rem_pool[rem_n++] = static_cast<uint8_t>(r);
+                }
+                std::mt19937 rng(hseed);
+                auto mc_deadline = t0 + std::chrono::milliseconds(550);
+
+                // 固定开局 z_base 模板
+                float z_base[39 * 54];
+                std::memset(z_base, 0, sizeof(z_base));
+                z_base[19] = 1.0f;           // landlord 20
+                z_base[20 + 16] = 1.0f;      // lu 17
+                z_base[37 + 16] = 1.0f;      // ld 17
+                for (int i = 7 * 54; i < 39 * 54; ++i) z_base[i] = -1.0f;
+
+                float sum_wp = 0.0f, sum_sc = 0.0f;
+                std::vector<Move> moves;
+                std::vector<float> act54, sc, wp;
+
+                for (int m = 0; m < w_.mc_num; ++m) {
+                    if (std::chrono::steady_clock::now() >= mc_deadline) break;
+                    // 无放回抽 3 张底牌（局部 Fisher-Yates）
+                    for (int k = 0; k < 3; ++k) {
+                        std::uniform_int_distribution<int> dist(k, rem_n - 1);
+                        std::swap(rem_pool[k], rem_pool[dist(rng)]);
+                    }
+                    uint8_t h20[15], pub3[15] = {0}, oth[15];
+                    std::memcpy(h20, cnt, 15);
+                    for (int k = 0; k < 3; ++k) {
+                        h20[rem_pool[k]]++;
+                        pub3[rem_pool[k]]++;
+                    }
+                    for (int r = 0; r < 15; ++r) oth[r] = static_cast<uint8_t>(FULL_D[r] - h20[r]);
+
+                    generate_free_moves(h20, moves, true);
+                    // 仅保留与 Python Platt 标定器 100% 同构的核心起手牌型（去掉四带二与复杂带翼，速度翻倍）
+                    moves.erase(
+                        std::remove_if(moves.begin(), moves.end(), [](const Move& mv) {
+                            return mv.type == MT_FOUR_TWO_SINGLES || mv.type == MT_FOUR_TWO_PAIRS ||
+                                   mv.type == MT_PLANE_SINGLES || mv.type == MT_PLANE_PAIRS ||
+                                   mv.type == MT_SHUTTLE || mv.type == MT_SHUTTLE_SINGLES || mv.type == MT_SHUTTLE_PAIRS;
+                        }),
+                        moves.end()
+                    );
+                    int nm = static_cast<int>(moves.size());
+                    if (nm == 0) continue;
+
+                    counts_to_54(h20, z_base + 1 * 54);
+                    counts_to_54(oth, z_base + 2 * 54);
+                    counts_to_54(pub3, z_base + 3 * 54);
+
+                    act54.resize(static_cast<size_t>(nm) * 54);
+                    for (int i = 0; i < nm; ++i) counts_to_54(moves[i].c, act54.data() + static_cast<size_t>(i) * 54);
+                    // 使用主地主模型 card[0] 快速评估随机底牌（与 Platt 标定器 100% 同构且极速！）
+                    w_.card[0].forward_batch(z_base, act54.data(), X_LANDLORD, nm, sc, wp);
+
+                    int bi = 0;
+                    for (int i = 1; i < nm; ++i) if (sc[i] > sc[bi]) bi = i;
+                    sum_sc += sc[bi];
+                    sum_wp += wp[bi];
+                    mc_done++;
+                }
+
+                if (mc_done >= 4) {
+                    float mc_wp = sum_wp / static_cast<float>(mc_done);
+                    float mc_sc = sum_sc / static_cast<float>(mc_done);
+                    float zc = w_.mc_c0
+                             + w_.mc_cbid * logit_scalar(p_bid)
+                             + w_.mc_cmcwp * logit_scalar(mc_wp)
+                             + w_.mc_cmcsc * logit_scalar(mc_sc);
+                    p_cal = sigmoid_scalar(zc);
+                    float dp = p_cal - p_bid;
+                    for (int b = 1; b <= 3; ++b) elo_q[b] += w_.mc_gamma * dp;
+                }
+            }
+            elo_q[0] += w_.mc_delta0;
+        }
+
         int best_b = legal[0];
         float best_val = elo_q[best_b];
         for (int b : legal) {
@@ -2176,11 +2564,11 @@ public:
         }
 
         auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
-        char buf[220];
+        char buf[240];
         std::snprintf(
             buf, sizeof(buf),
-            "{\"phase\":\"bid\",\"b\":%d,\"pL\":%.3f,\"pF\":%.3f,\"q\":[%.2f,%.2f,%.2f,%.2f],\"ms\":%lld}",
-            best_b, wp_probs[0], wp_probs[1], elo_q[0], elo_q[1], elo_q[2], elo_q[3], (long long)ms
+            "{\"phase\":\"bid\",\"b\":%d,\"pL\":%.3f,\"pC\":%.3f,\"mc\":%d,\"q\":[%.2f,%.2f,%.2f,%.2f],\"ms\":%lld}",
+            best_b, p_bid, p_cal, mc_done, elo_q[0], elo_q[1], elo_q[2], elo_q[3], (long long)ms
         );
         debug_out = buf;
         return best_b;
@@ -2210,9 +2598,9 @@ public:
             max_enemy = st.cards_left[st.landlord];
         }
         Move lock_mv;
-        int lock_d = lock_solver_.find_lock_move(
+        int lock_d = (eg_cap_ >= 0) ? lock_solver_.find_lock_move(
             st.my_cnt, st.cards_left[st.my_seat], other_cnt, max_enemy, legal, lock_mv
-        );
+        ) : 0;
         if (lock_d > 0) {
             auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
             char buf[128];
@@ -2221,7 +2609,7 @@ public:
             return st.move_to_card_ids(lock_mv);
         }
 
-        // Layer 2: WP-ResNet 神经网络评估全部合法动作
+        // Layer 2: WP-ResNet + AlphaDou 炸弹态势自适应门控 (无炸0.12保留亿局ADP精度，有炸地主0.35/农民0.30抑制倍数偏置)
         int ridx = st.role_idx(st.my_seat);
         float z_base[39 * 54];
         st.encode_resnet_base(z_base);
@@ -2229,30 +2617,52 @@ public:
         std::vector<float> act54(static_cast<size_t>(N) * 54);
         for (int i = 0; i < N; ++i) counts_to_54(legal[i].c, act54.data() + static_cast<size_t>(i) * 54);
 
-        const float* x_vec = (ridx == 0) ? X_LANDLORD : X_FARMER;
+        bool has_bomb = has_potential_bomb(st.my_cnt, other_cnt);
+        float adaptive_alpha = has_bomb ? ((ridx == 0) ? 0.35f : 0.30f) : 0.12f;
         std::vector<float> nn_scores, nn_wps;
-        w_.card[ridx].forward_batch(z_base, act54.data(), x_vec, N, nn_scores, nn_wps);
+        eval_card_ensemble(ridx, z_base, act54.data(), N, nn_scores, nn_wps, adaptive_alpha);
 
         int best_idx = 0;
         for (int i = 1; i < N; ++i) {
             if (nn_scores[i] > nn_scores[best_idx]) best_idx = i;
         }
 
-        // Layer 3: 残局信念采样精确 Alpha-Beta 求解器
+        // 辅助函数：预测对手手牌信念概率（BeliefNet 已内含历史过牌特征，避免手工重复加权）
+        auto get_belief_probs = [&](float p_nxt[15]) {
+            int nxt_seat = (st.my_seat + 1) % 3;
+            int prv_seat = (st.my_seat + 2) % 3;
+            if (w_.belief.loaded) {
+                float bfeat[408];
+                st.encode_belief_feat(bfeat);
+                w_.belief.forward(bfeat, p_nxt);
+            } else {
+                float prior = st.cards_left[nxt_seat] / static_cast<float>(std::max(1, st.cards_left[nxt_seat] + st.cards_left[prv_seat]));
+                for (int r = 0; r < 15; ++r) p_nxt[r] = prior;
+            }
+        };
+
+        uint8_t pub_rem_ll[15];
+        for (int r = 0; r < 15; ++r) {
+            int rem = static_cast<int>(st.pub_cnt[r]) - static_cast<int>(st.played_cnt[st.landlord][r]);
+            pub_rem_ll[r] = static_cast<uint8_t>(std::max(0, rem));
+        }
+
+        // Layer 3: 残局 v3 信念采样精确 Alpha-Beta 求解器
         int total_left = st.cards_left[0] + st.cards_left[1] + st.cards_left[2];
         int min_other = std::min(st.cards_left[(st.my_seat + 1) % 3], st.cards_left[(st.my_seat + 2) % 3]);
-        bool trigger_endgame = (total_left <= 28) ||
-                               (st.cards_left[st.my_seat] <= 10 && total_left <= 30) ||
-                               (min_other <= 2 && total_left <= 34);
+        bool trigger_endgame = (eg_cap_ > 0) && (
+                               (total_left <= eg_cap_) ||
+                               (st.cards_left[st.my_seat] <= 10 && total_left <= eg_cap_ + 2) ||
+                               (min_other <= 2 && total_left <= eg_cap_ + 6));
 
         if (trigger_endgame && N > 1) {
-            // 选取 Top-8~10 神经网络高分候选动作 + 关键战术动作 (PASS / 炸弹 / 火箭 / 最大单 / 最小单)
+            // 保持精准黄金候选数 (Top-9 / Top-7 + 关键战术动作)，杜绝多重检验假阳性并确保超高算穿率！
             std::vector<int> order(N);
             for (int i = 0; i < N; ++i) order[i] = i;
             std::sort(order.begin(), order.end(), [&](int a, int b) { return nn_scores[a] > nn_scores[b]; });
 
             std::vector<int> cand_indices;
-            int top_k = std::min(N, (total_left <= 18) ? 10 : 7);
+            int top_k = std::min(N, (total_left <= 18) ? 9 : 7);
             for (int i = 0; i < top_k; ++i) cand_indices.push_back(order[i]);
 
             auto add_if_absent = [&](int idx) {
@@ -2274,28 +2684,14 @@ public:
                 add_if_absent(min_single_idx);
             }
 
-            // 使用 BeliefNet 预测对手手牌归属概率
             float p_nxt[15];
             int nxt_seat = (st.my_seat + 1) % 3;
             int prv_seat = (st.my_seat + 2) % 3;
-            if (w_.belief.loaded) {
-                float bfeat[408];
-                st.encode_belief_feat(bfeat);
-                w_.belief.forward(bfeat, p_nxt);
-            } else {
-                float prior = st.cards_left[nxt_seat] / static_cast<float>(std::max(1, st.cards_left[nxt_seat] + st.cards_left[prv_seat]));
-                for (int r = 0; r < 15; ++r) p_nxt[r] = prior;
-            }
+            get_belief_probs(p_nxt);
 
-            uint8_t pub_rem_ll[15];
-            for (int r = 0; r < 15; ++r) {
-                int rem = static_cast<int>(st.pub_cnt[r]) - static_cast<int>(st.played_cnt[st.landlord][r]);
-                pub_rem_ll[r] = static_cast<uint8_t>(std::max(0, rem));
-            }
-
-            int K_worlds = (total_left <= 18) ? 36 : ((total_left <= 23) ? 24 : 16);
-            int node_lim = (total_left <= 18) ? 140000 : 75000;
-            auto hard_deadline = t0 + std::chrono::milliseconds(520);
+            int K_worlds = (total_left <= 18) ? 44 : ((total_left <= 23) ? 28 : 18);
+            int node_lim = (total_left <= 18) ? 160000 : 85000;
+            auto hard_deadline = t0 + std::chrono::milliseconds(480);
 
             std::vector<int> win_cnt(cand_indices.size(), 0);
             std::vector<int> solved_cnt(cand_indices.size(), 0);
@@ -2313,7 +2709,7 @@ public:
                     p_nxt, rng, hands[nxt_seat], hands[prv_seat]
                 );
 
-                // 每个确定化世界只清空一次 8MB 共享置换表，跨候选动作共享极大提速！
+                // 世代号零清零切换世界，跨所有候选动作共享 16MB 置换表！
                 endgame_solver_.begin_world(st.landlord);
                 for (size_t ci = 0; ci < cand_indices.size(); ++ci) {
                     if (std::chrono::steady_clock::now() >= hard_deadline) break;
@@ -2328,16 +2724,33 @@ public:
                     }
                 }
                 worlds_done++;
+
+                // SPRT 置信早停：跑完 12 个世界后若第一名以 >0.45 胜率差碾压第二名（或全 0%/全 100%），提前结束省时！
+                if (worlds_done == 12) {
+                    float top1 = -1.0f, top2 = -1.0f;
+                    int solved_all = 0;
+                    for (size_t ci = 0; ci < cand_indices.size(); ++ci) {
+                        if (solved_cnt[ci] >= 10) {
+                            solved_all++;
+                            float r = static_cast<float>(win_cnt[ci]) / static_cast<float>(solved_cnt[ci]);
+                            if (r > top1) { top2 = top1; top1 = r; }
+                            else if (r > top2) { top2 = r; }
+                        }
+                    }
+                    if (solved_all == static_cast<int>(cand_indices.size())) {
+                        if ((top1 - top2 >= 0.45f) || (top1 <= 0.01f) || (top2 >= 0.99f)) break;
+                    }
+                }
             }
 
-            // 统计残局求解置信度并与神经网络概率融合
+            // 统计残局求解置信度并与神经网络概率融合（保持高覆盖率与稳健 +0.05 改写边际！）
             int total_solved = 0;
             for (int sc : solved_cnt) total_solved += sc;
             float avg_solved_ratio = (worlds_done > 0 && !cand_indices.empty())
                 ? static_cast<float>(total_solved) / static_cast<float>(worlds_done * cand_indices.size())
                 : 0.0f;
 
-            if (worlds_done >= 5 && avg_solved_ratio >= 0.55f) {
+            if (worlds_done >= 5 && avg_solved_ratio >= 0.58f) {
                 int eg_best_ci = 0;
                 float eg_best_val = -1e9f;
                 int nn_best_ci = 0;
@@ -2355,12 +2768,11 @@ public:
                         eg_best_ci = static_cast<int>(ci);
                     }
                 }
-                // 高置信门控：若与 NN 首选不同，需在精确残局胜率上具备清晰优势才切换，防止少量样本噪声误切
                 int chosen_ci = eg_best_ci;
                 if (eg_best_ci != nn_best_ci && solved_cnt[eg_best_ci] > 0 && solved_cnt[nn_best_ci] > 0) {
                     float ewr_eg = static_cast<float>(win_cnt[eg_best_ci]) / solved_cnt[eg_best_ci];
                     float ewr_nn = static_cast<float>(win_cnt[nn_best_ci]) / solved_cnt[nn_best_ci];
-                    if (ewr_eg < ewr_nn + 0.05f) {
+                    if (ewr_eg < ewr_nn + 0.050f) {
                         chosen_ci = nn_best_ci;
                     }
                 }
@@ -2445,11 +2857,15 @@ std::string resolve_weight_path(int argc, char** argv) {
     for (int i = 1; i + 1 < argc; ++i) {
         if (std::string(argv[i]) == "--weights") return argv[i + 1];
     }
-    // Botzone 在线存储空间位于 ./data/
+    // Botzone 在线存储空间位于 ./data/（优先加载 v2 双模型集成权重，自动兼容回退 v1）
     const char* candidates[] = {
+        "data/dou_apex_v2.bin",
+        "./data/dou_apex_v2.bin",
+        "checkpoints/dou_apex_v2.bin",
         "data/dou_apex_v1.bin",
         "./data/dou_apex_v1.bin",
         "checkpoints/dou_apex_v1.bin",
+        "dou_apex_v2.bin",
         "dou_apex_v1.bin"
     };
     for (const char* p : candidates) {
@@ -2466,11 +2882,14 @@ int main(int argc, char** argv) {
     std::cin.tie(nullptr);
 
     bool use_keep_running = true;
+    int eg_cap = 30;
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--no-keep-running") use_keep_running = false;
+        if (std::string(argv[i]) == "--eg-cap" && i + 1 < argc) eg_cap = std::atoi(argv[++i]);
     }
 
     DouApexEngine engine;
+    engine.set_eg_cap(eg_cap);
     std::string wpath = resolve_weight_path(argc, argv);
     if (!engine.init(wpath)) {
         std::cerr << "Failed to load weights from: " << wpath << "\n";

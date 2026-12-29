@@ -21,10 +21,11 @@ import tests.botzone_official_judge as judge
 class CppKeepRunningProcess:
     """精确模拟 Botzone 长时运行调度器与单个 C++17 Bot 进程交互。"""
 
-    def __init__(self, exe_path: str, weight_path: str, keep_running: bool = True):
+    def __init__(self, exe_path: str, weight_path: str, keep_running: bool = True, extra_args=None):
         self.exe_path = exe_path
         self.weight_path = weight_path
         self.keep_running = keep_running
+        self.extra_args = list(extra_args) if extra_args else []
         self.proc = None
         self.requests = []
         self.responses = []
@@ -33,6 +34,8 @@ class CppKeepRunningProcess:
         cmd = [self.exe_path, "--weights", self.weight_path]
         if not self.keep_running:
             cmd.append("--no-keep-running")
+        if self.extra_args:
+            cmd.extend(self.extra_args)
         self.proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,

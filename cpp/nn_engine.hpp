@@ -7,6 +7,7 @@
 // 4. IEEE 754 FP16 查表极速解码（总权重文件仅 ~23 MB，加载耗时 < 50ms）
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -230,6 +231,12 @@ inline float sigmoid_scalar(float x) {
     }
 }
 
+inline float logit_scalar(float p) {
+    if (p < 1e-4f) p = 1e-4f;
+    if (p > 1.0f - 1e-4f) p = 1.0f - 1e-4f;
+    return std::log(p / (1.0f - p));
+}
+
 // =========================================================================
 // 三个网络定义: ResnetCardModel / BidModel / BeliefModel
 // =========================================================================
@@ -267,7 +274,8 @@ struct ResnetCardModel {
         const float* x_base15,
         int B,
         std::vector<float>& out_score,
-        std::vector<float>& out_wp
+        std::vector<float>& out_wp,
+        float alpha_override = -1.0f
     ) const {
         // Shared Prefix Conv1 优化：对公共的 39 通道 (ic = 1..39) 仅卷积 1 次，得到 base_c1(80, 27)！
         const int L1 = 27;
@@ -368,11 +376,12 @@ struct ResnetCardModel {
         if (has_wp) {
             std::vector<float> wp_logit(static_cast<size_t>(B));
             gemm_nt_bias(f3.data(), wp_head.w.data(), wp_head.b.data(), wp_logit.data(), B, 256, 1);
+            float eff_a = (alpha_override >= 0.0f) ? alpha_override : wp_alpha;
             for (int b = 0; b < B; ++b) {
                 float wp = sigmoid_scalar(wp_logit[b]);
                 float adp_p = sigmoid_scalar(adp[b] * 8.0f);
                 out_wp[b] = wp;
-                out_score[b] = wp_alpha * wp + (1.0f - wp_alpha) * adp_p;
+                out_score[b] = eff_a * wp + (1.0f - eff_a) * adp_p;
             }
         } else {
             for (int b = 0; b < B; ++b) {
@@ -456,9 +465,20 @@ struct BeliefModel {
 };
 
 struct DouApexWeights {
-    ResnetCardModel card[3]; // 0=landlord, 1=landlord_down, 2=landlord_up
+    ResnetCardModel card[3];   // 主模型 A: 0=landlord, 1=landlord_down, 2=landlord_up
     BidModel bid;
     BeliefModel belief;
+
+    // v2/v3 扩展: 通用多模型异构集成 (支持双模型或三模型: WP-ResNet + VRPO-v2 + VRPO-r1)
+    float ens_w_a = 1.0f;
+    std::vector<float> extra_w;
+    std::vector<std::array<ResnetCardModel, 3>> extra_cards;
+
+    // v2/v3 扩展: 去偏置标定蒙特卡洛底牌叫分参数 (Debiased MC Auction)
+    bool has_mc_cal = false;
+    float mc_c0 = 0.0f, mc_cbid = 1.0f, mc_cmcwp = 0.0f, mc_cmcsc = 0.0f;
+    float mc_gamma = 0.0f, mc_delta0 = 0.0f;
+    int mc_num = 12;
 
     bool load_from_file(const std::string& path) {
         std::ifstream in(path, std::ios::binary);
@@ -473,6 +493,55 @@ struct DouApexWeights {
         for (int i = 0; i < 3; ++i) card[i].load(in, is_fp16);
         bid.load(in);
         belief.load(in);
+        ens_w_a = 1.0f;
+        extra_w.clear();
+        extra_cards.clear();
+        has_mc_cal = false;
+        if (ver == 2 && in.good()) {
+            int hcb = 0;
+            float wb = 0.0f;
+            in.read(reinterpret_cast<char*>(&hcb), 4);
+            in.read(reinterpret_cast<char*>(&wb), 4);
+            if (hcb != 0) {
+                ens_w_a = 1.0f - wb;
+                extra_w.push_back(wb);
+                extra_cards.emplace_back();
+                for (int i = 0; i < 3; ++i) extra_cards.back()[i].load(in, is_fp16);
+            }
+            int hmc = 0;
+            in.read(reinterpret_cast<char*>(&hmc), 4);
+            has_mc_cal = (hmc != 0);
+            if (has_mc_cal) {
+                float params[6];
+                in.read(reinterpret_cast<char*>(params), sizeof(params));
+                in.read(reinterpret_cast<char*>(&mc_num), 4);
+                mc_c0 = params[0]; mc_cbid = params[1];
+                mc_cmcwp = params[2]; mc_cmcsc = params[3];
+                mc_gamma = params[4]; mc_delta0 = params[5];
+            }
+        } else if (ver >= 3 && in.good()) {
+            int num_extra = 0;
+            in.read(reinterpret_cast<char*>(&num_extra), 4);
+            in.read(reinterpret_cast<char*>(&ens_w_a), 4);
+            for (int e = 0; e < num_extra; ++e) {
+                float we = 0.0f;
+                in.read(reinterpret_cast<char*>(&we), 4);
+                extra_w.push_back(we);
+                extra_cards.emplace_back();
+                for (int i = 0; i < 3; ++i) extra_cards.back()[i].load(in, is_fp16);
+            }
+            int hmc = 0;
+            in.read(reinterpret_cast<char*>(&hmc), 4);
+            has_mc_cal = (hmc != 0);
+            if (has_mc_cal) {
+                float params[6];
+                in.read(reinterpret_cast<char*>(params), sizeof(params));
+                in.read(reinterpret_cast<char*>(&mc_num), 4);
+                mc_c0 = params[0]; mc_cbid = params[1];
+                mc_cmcwp = params[2]; mc_cmcsc = params[3];
+                mc_gamma = params[4]; mc_delta0 = params[5];
+            }
+        }
         return in.good() || in.eof();
     }
 };
